@@ -197,6 +197,12 @@ impl MediaSource for HttpSource {
     fn description(&self) -> String {
         self.url.to_string()
     }
+    fn reopen(&self) -> Option<Box<dyn MediaSource>> {
+        if !self.seekable {
+            return None;
+        }
+        HttpSource::open(self.url.clone()).ok().map(|s| Box::new(s) as Box<dyn MediaSource>)
+    }
 }
 
 fn invalid_seek() -> io::Error {

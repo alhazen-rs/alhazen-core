@@ -1,7 +1,7 @@
 //! Byte-level media inputs.
 
 #[cfg(feature = "native")]
-mod cache;
+pub(crate) mod cache;
 mod file;
 mod memory;
 #[cfg(feature = "http")]
@@ -34,6 +34,12 @@ pub trait MediaSource: Read + Seek + Send {
     /// read trailing tags). `false` for network sources.
     fn is_local(&self) -> bool {
         false
+    }
+    /// A second, independent reader of the same bytes (its own position and connection), if this
+    /// source can make one. Demuxers use it to read tracks that are stored far apart in the file
+    /// side by side, instead of jumping between them.
+    fn reopen(&self) -> Option<Box<dyn MediaSource>> {
+        None
     }
 }
 
