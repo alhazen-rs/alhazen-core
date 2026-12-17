@@ -122,6 +122,11 @@ impl Gpu {
         Ok(true)
     }
 
+    /// The size of the session's surfaces.
+    pub fn surface_size(&self) -> Option<(u32, u32)> {
+        self.session.as_ref().map(|s| s.pool.size)
+    }
+
     /// Whether the session for `profile` takes a picture of `w`x`h` as it is: no larger than its
     /// surfaces and within the driver's limits. (VP9 changes size between keyframes; Mesa's
     /// decoder follows each picture's size within one context, and only there keeps the

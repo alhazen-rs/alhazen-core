@@ -764,6 +764,41 @@ mod tests {
         assert!(rx.try_iter().any(|e| matches!(e, PlayerEvent::Warning(w) if w.contains("spare"))));
     }
 
+    /// Decodes until it meets a picture it can't take at all, like a GPU given a VP9 picture
+    /// that grew past its limits mid-stream.
+    struct OutgrownMidStream;
+    impl VideoDecoder for OutgrownMidStream {
+        fn send_packet(&mut self, _: &Packet) -> Result<()> {
+            Err(Error::Unsupported("a picture size the GPU doesn't decode"))
+        }
+        fn receive_frame(&mut self) -> Result<Option<DecodedFrame>> {
+            Ok(None)
+        }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn an_unsupported_picture_mid_stream_hands_over_at_once() {
+        let shared = shared(Arc::new(MockClock::new()));
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
+        let mut registry = Registry::empty();
+        registry.register(Arc::new(Spare));
+        let mut decode = DecodeLoop::new(Box::new(OutgrownMidStream), pool);
+        decode.decoded_any = true; // frames were shown before this picture
+        decode.fallback = Some(Fallback {
+            registry: Arc::new(registry),
+            stream: StreamInfo::new(1, crate::demux::StreamKind::Video, crate::demux::Codec::Vp9),
+            threads: 1,
+            order: None,
+            current: "outgrown",
+            speed: false,
+        });
+        let packet = Packet { stream: 1, pts: Duration::ZERO, keyframe: false, data: vec![0], generation: 0 };
+        assert!(decode.on_packet(&shared, packet));
+        assert!(decode.fallback.is_none(), "switched on the first such error, not after MAX_DECODE_ERRORS");
+        assert_eq!(*shared.video_backend.lock().unwrap(), Some("spare"));
+    }
+
     #[test]
     fn decoders_get_the_display_size_before_each_packet() {
         let shared = shared(Arc::new(MockClock::new()));

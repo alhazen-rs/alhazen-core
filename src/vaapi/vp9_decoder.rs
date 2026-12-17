@@ -84,16 +84,26 @@ impl Vp9Decoder {
         // gets (SVC streams start small). An inter picture that doesn't fit can't be decoded
         // here: the next backend takes over from the last keyframe.
         if !self.gpu.takes(profile, size.0, size.1) {
-            if !h.key {
+            // Intra-only pictures can start a stream too (they reference nothing).
+            if !h.intra() {
                 return Err(Error::Unsupported("a picture size the GPU doesn't decode"));
             }
-            // Eight slots, the picture being decoded, and one spare.
-            let big = (size.0.max(self.stream_size.0), size.1.max(self.stream_size.1));
+            // Eight slots, the picture being decoded, and one spare. At least 1080p, as containers
+            // often give only the first picture's size (an SVC stream's smallest layer); smaller
+            // when the GPU won't make that.
+            let stream = (size.0.max(self.stream_size.0), size.1.max(self.stream_size.1));
+            let big = (stream.0.max(1920), stream.1.max(1080));
             let slots = &self.slots;
             let held = |s| slots.iter().flatten().any(|p: &Picture| p.surface == s);
-            if big == size || self.gpu.session_keeping((profile, big.0, big.1, 10), held).is_err() {
-                self.gpu.session_keeping((profile, size.0, size.1, 10), held)?;
+            let mut made = Err(Error::Unsupported("a picture size the GPU doesn't decode"));
+            for (w, h) in [big, stream, size] {
+                made = self.gpu.session_keeping((profile, w, h, 10), held);
+                if made.is_ok() {
+                    break;
+                }
             }
+            made?;
+            let big = self.gpu.surface_size().unwrap_or(size);
             if !self.gpu.takes(profile, size.0, size.1) {
                 return Err(Error::Unsupported("a picture size the GPU doesn't decode"));
             }
