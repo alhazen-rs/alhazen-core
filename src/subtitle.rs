@@ -92,6 +92,13 @@ impl SubtitleTrack {
         Self { cues, latest_end, skipped }
     }
 
+    /// [`Self::from_srt`] on a file's bytes in whatever encoding it was saved in: UTF-8 or
+    /// UTF-16 (with or without a byte order mark), or a legacy one such as Windows-1256
+    /// (Arabic), Windows-1251 (Cyrillic) or GBK, guessed the way Firefox guesses unlabeled pages.
+    pub fn from_srt_bytes(bytes: &[u8]) -> Self {
+        Self::from_srt(&decode_text(bytes))
+    }
+
     /// All cues in start order, preserving file order for ties.
     pub fn cues(&self) -> &[SubtitleCue] {
         &self.cues
@@ -108,6 +115,32 @@ impl SubtitleTrack {
         let past = self.latest_end.partition_point(|&end| end <= position);
         self.cues[past..].iter().take_while(move |cue| cue.start <= position).filter(move |cue| position < cue.end)
     }
+}
+
+/// A text file's bytes as text, whatever its encoding. Bytes that don't decode become U+FFFD.
+fn decode_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
+    if let Some((encoding, bom)) = Encoding::for_bom(bytes) {
+        return encoding.decode_without_bom_handling(&bytes[bom..]).0;
+    }
+    // UTF-16 without a mark: text in it is mostly ASCII (timings, digits, line breaks), so one
+    // byte of each pair is zero far more often than any 8-bit encoding has zero bytes.
+    let zeros = |start: usize| bytes.iter().skip(start).step_by(2).filter(|&&b| b == 0).count();
+    let pairs = bytes.len() / 2;
+    if pairs > 0 && bytes.len().is_multiple_of(2) {
+        if zeros(1) * 3 > pairs && zeros(0) * 10 < pairs {
+            return UTF_16LE.decode_without_bom_handling(bytes).0;
+        }
+        if zeros(0) * 3 > pairs && zeros(1) * 10 < pairs {
+            return UTF_16BE.decode_without_bom_handling(bytes).0;
+        }
+    }
+    if let Some(text) = UTF_8.decode_without_bom_handling_and_without_replacement(bytes) {
+        return text;
+    }
+    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
+    detector.feed(bytes, true);
+    detector.guess(None, chardetng::Utf8Detection::Deny).decode_without_bom_handling(bytes).0
 }
 
 fn cue(timing: &str, text: String) -> Result<SubtitleCue, &'static str> {
@@ -219,6 +252,46 @@ mod tests {
             // The cues around the broken one still play.
             assert_eq!(at(&track, 500), ["ok"], "{block}");
             assert_eq!(at(&track, 5500), ["later"], "{block}");
+        }
+    }
+
+    #[test]
+    fn files_in_any_encoding_read_the_same() {
+        let srt = "1\r\n00:00:01,000 --> 00:00:02,000\r\nمرحبا بكم في الفيلم، هذه ترجمة عربية\r\n\r\n\
+                   2\r\n00:00:03,000 --> 00:00:04,000\r\nكيف حالك اليوم؟ أنا بخير والحمد لله\r\n";
+        let utf16 = |le: bool| -> Vec<u8> {
+            srt.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }).collect()
+        };
+        let mut bom_le = vec![0xFF, 0xFE];
+        bom_le.extend(utf16(true));
+        let mut bom_be = vec![0xFE, 0xFF];
+        bom_be.extend(utf16(false));
+        let mut bom_utf8 = b"\xEF\xBB\xBF".to_vec();
+        bom_utf8.extend(srt.as_bytes());
+        let (windows_1256, _, lossy) = encoding_rs::WINDOWS_1256.encode(srt);
+        assert!(!lossy);
+        for (name, bytes) in [
+            ("UTF-8", srt.as_bytes().to_vec()),
+            ("UTF-8 with BOM", bom_utf8),
+            ("UTF-16LE with BOM", bom_le),
+            ("UTF-16BE with BOM", bom_be),
+            ("UTF-16LE", utf16(true)),
+            ("UTF-16BE", utf16(false)),
+            ("Windows-1256", windows_1256.into_owned()),
+        ] {
+            let track = SubtitleTrack::from_srt_bytes(&bytes);
+            assert!(track.skipped().is_empty(), "{name}");
+            assert_eq!(at(&track, 1500), ["مرحبا بكم في الفيلم، هذه ترجمة عربية"], "{name}");
+            assert_eq!(at(&track, 3500), ["كيف حالك اليوم؟ أنا بخير والحمد لله"], "{name}");
+        }
+    }
+
+    #[test]
+    fn short_legacy_files_are_guessed_too() {
+        for (encoding, line) in [(encoding_rs::WINDOWS_1256, "مرحبا"), (encoding_rs::WINDOWS_1251, "Привет, мир")] {
+            let srt = format!("1\n00:00:01,000 --> 00:00:02,000\n{line}\n");
+            let track = SubtitleTrack::from_srt_bytes(&encoding.encode(&srt).0);
+            assert_eq!(at(&track, 1500), [line], "{}", encoding.name());
         }
     }
 

@@ -154,12 +154,13 @@ lines for the player entity and the element.
 
 ## External SRT subtitles
 
-Parse a UTF-8 sidecar once, then query it at the player's media position on each redraw:
+Parse a sidecar once, then query it at the player's media position on each redraw:
 
 ```rust
 use alhazen_core::subtitle::SubtitleTrack;
 
-let track = SubtitleTrack::from_srt(&std::fs::read_to_string("movie.srt")?);
+// Any encoding: UTF-8, UTF-16, or legacy ones such as Windows-1256 (Arabic), detected.
+let track = SubtitleTrack::from_srt_bytes(&std::fs::read("movie.srt")?);
 // Broken cues are left out; the rest plays. `track.skipped()` lists them (line and reason).
 
 // In the render loop, draw every active cue, including overlapping dialogue.
@@ -168,9 +169,10 @@ for cue in track.active_at(player.position()) {
 }
 ```
 
-The file must be UTF-8: `read_to_string` fails on anything else. Many subtitles, Arabic ones
-especially, are still in an older encoding such as Windows-1256, so convert those to UTF-8 first
-(for example with the `encoding_rs` crate) before handing the text to `from_srt`.
+`from_srt_bytes` reads the file in whatever encoding it was saved in: UTF-8 or UTF-16 (with or
+without a byte order mark), or a legacy encoding such as Windows-1256 (Arabic), Windows-1251
+(Cyrillic) or GBK, guessed the way Firefox guesses unlabeled pages. Text you already have as a
+`&str` goes to `from_srt`.
 
 Replace the displayed subtitles with the query result, clearing them when it is empty.
 Seeking and speed changes need no separate subtitle clock. The application chooses

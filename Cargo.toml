@@ -47,6 +47,10 @@ audio-output = ["dep:cpal"]
 
 [dependencies]
 thiserror = "2"
+# Subtitle files in any encoding: Mozilla's decoders and Firefox's encoding detector
+# (Apache-2.0 OR MIT; encoding_rs's data tables also BSD-3-Clause).
+encoding_rs = "0.8"
+chardetng = "1"
 url = "2.5"
 crossbeam-channel = "0.5"
 rayon = "1.12"
