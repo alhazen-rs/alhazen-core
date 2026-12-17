@@ -4,7 +4,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::time::Duration;
 
 use super::{Codec, Demuxer, Metadata, Packet, PcmFormat, StreamInfo, StreamKind};
-use crate::source::{CachedSource, MediaSource};
+use crate::source::{CachedSource, MediaSource, cache};
 use crate::{Error, Result};
 
 struct SampleRef {
@@ -17,8 +17,19 @@ struct SampleRef {
     keyframe: bool,
 }
 
-pub struct Mp4Demuxer {
+/// Tracks whose samples are stored further apart than this (in bytes, at the same decode time)
+/// are read through one connection each instead of a shared read window this large.
+const MAX_SHARED_WINDOW: u64 = 32 << 20;
+
+/// Where samples are read from: one reader for all tracks, or one per track.
+struct Reader {
+    /// The track this reader serves; `None` serves every track.
+    stream: Option<u32>,
     src: Box<dyn MediaSource>,
+}
+
+pub struct Mp4Demuxer {
+    readers: Vec<Reader>,
     streams: Vec<StreamInfo>,
     /// All samples of all tracks in decode-time order.
     samples: Vec<SampleRef>,
@@ -29,25 +40,37 @@ pub struct Mp4Demuxer {
 
 impl Mp4Demuxer {
     pub fn open(src: Box<dyn MediaSource>) -> Result<Self> {
+        Self::open_with(src, MAX_SHARED_WINDOW)
+    }
+
+    fn open_with(mut src: Box<dyn MediaSource>, max_shared_window: u64) -> Result<Self> {
         if !src.is_seekable() {
             return Err(Error::Unsupported("MP4 from a non-seekable source"));
         }
         let size = src.byte_len().ok_or(Error::Unsupported("MP4 from a source of unknown length"))?;
-        // Samples are read in decode order, and interleaved audio/video makes consecutive
-        // samples seek backwards a few KiB. Keep a sliding window so network sources do not
-        // reconnect for every packet (a reconnect per seek is ~150 ms over TLS).
-        let mut src: Box<dyn MediaSource> =
-            if src.is_local() { src } else { Box::new(CachedSource::new(src)) };
-        // re_mp4 keeps only three fields of the AAC config; read the real bytes ourselves.
-        let (moov_start, moov) = read_moov(src.as_mut(), size).unwrap_or_default();
+        // The index (`moov`) is wherever the writer put it: first (`faststart`) or after the media
+        // data (phones, recorders, OBS). Walking the top-level box headers finds it either way
+        // without reading the media data. re_mp4 keeps only three fields of the AAC config, so
+        // its raw bytes are needed anyway.
+        let index = read_index(src.as_mut(), size);
+        let (moov_start, moov) = index.as_ref().map(|i| (i.moov_start, i.moov.clone())).unwrap_or_default();
         let mut meta = Metadata::default();
         super::tags::mp4::parse_moov_tags(&moov, &mut meta);
         // re_mp4 rejects iTunes tag data it doesn't know (a PNG cover, type 14): it never sees
         // `moov/udta`, whose tags were just read above.
-        let hide = udta_offset(&moov).map(|at| moov_start + at + 4);
-        src.seek(SeekFrom::Start(0))?;
-        let mp4 = re_mp4::Mp4::read(BufReader::new(HideBox { src: src.as_mut(), hide, pos: 0 }), size)
-            .map_err(|e| Error::Demux(format!("mp4: {e}")))?;
+        let mp4 = match index.as_ref().and_then(Index::standalone) {
+            // The index is already in memory: parse it there instead of walking the file again
+            // (with the index at the end, that is two more requests over HTTP).
+            Some(bytes) => re_mp4::Mp4::read_bytes(&bytes),
+            // Fragmented files (their samples are listed in `moof`s through the whole file), or
+            // a file whose boxes `read_index` could not follow.
+            None => {
+                let hide = udta_offset(&moov).map(|at| moov_start + at + 4);
+                src.seek(SeekFrom::Start(0))?;
+                re_mp4::Mp4::read(BufReader::new(HideBox { src: src.as_mut(), hide, pos: 0 }), size)
+            }
+        }
+        .map_err(|e| Error::Demux(format!("mp4: {e}")))?;
 
         let mut streams = Vec::new();
         let mut samples = Vec::new();
@@ -190,7 +213,8 @@ impl Mp4Demuxer {
         }
         let samples = interleave_by_time(samples);
         let video_track = streams.iter().find(|s| s.kind == StreamKind::Video).map(|s| s.id);
-        Ok(Self { src, streams, samples, cursor: 0, video_track, metadata: (!meta.is_empty()).then_some(meta) })
+        let readers = plan_readers(src, &samples, max_shared_window);
+        Ok(Self { readers, streams, samples, cursor: 0, video_track, metadata: (!meta.is_empty()).then_some(meta) })
     }
 }
 
@@ -209,8 +233,12 @@ impl Demuxer for Mp4Demuxer {
         };
         self.cursor += 1;
         let mut data = vec![0u8; s.size as usize];
-        self.src.seek(SeekFrom::Start(s.offset))?;
-        self.src.read_exact(&mut data)?;
+        let reader = match self.readers.iter_mut().position(|r| r.stream.is_none_or(|id| id == s.stream)) {
+            Some(i) => &mut self.readers[i].src,
+            None => &mut self.readers[0].src,
+        };
+        reader.seek(SeekFrom::Start(s.offset))?;
+        reader.read_exact(&mut data)?;
         Ok(Some(Packet { stream: s.stream, pts: s.pts, keyframe: s.keyframe, data, generation: 0 }))
     }
 
@@ -313,10 +341,54 @@ impl Seek for HideBox<'_> {
     }
 }
 
-/// The body of the top-level `moov` box (top-level boxes are walked by header, `mdat` is never
-/// read), and the file offset where it starts.
-fn read_moov(src: &mut dyn MediaSource, size: u64) -> Option<(u64, Vec<u8>)> {
+/// The top-level boxes needed to parse a non-fragmented file without its media data.
+struct Index {
+    /// The whole `ftyp` box, if it came before `moov`.
+    ftyp: Option<Vec<u8>>,
+    /// File offset of `moov`'s body.
+    moov_start: u64,
+    /// The body of `moov`.
+    moov: Vec<u8>,
+}
+
+impl Index {
+    /// `ftyp` followed by `moov`: a complete file for re_mp4 to parse, without the media data.
+    /// Sample offsets in `moov` are absolute file offsets, so they stay valid. `None` for
+    /// fragmented files, whose samples are listed in `moof` boxes elsewhere in the file.
+    fn standalone(&self) -> Option<Vec<u8>> {
+        let ftyp = self.ftyp.as_ref()?;
+        if child(&self.moov, b"mvex").is_some() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(ftyp.len() + 16 + self.moov.len());
+        out.extend_from_slice(ftyp);
+        match u32::try_from(self.moov.len() + 8) {
+            Ok(len) => {
+                out.extend_from_slice(&len.to_be_bytes());
+                out.extend_from_slice(b"moov");
+            }
+            Err(_) => {
+                out.extend_from_slice(&1u32.to_be_bytes());
+                out.extend_from_slice(b"moov");
+                out.extend_from_slice(&(self.moov.len() as u64 + 16).to_be_bytes());
+            }
+        }
+        let body = out.len();
+        out.extend_from_slice(&self.moov);
+        if let Some(at) = udta_offset(&self.moov) {
+            // See `HideBox`: re_mp4 must not see `udta`.
+            let at = body + at as usize + 4;
+            out[at..at + 4].copy_from_slice(b"free");
+        }
+        Some(out)
+    }
+}
+
+/// The top-level `moov` box (and the `ftyp` before it), found by walking the top-level box
+/// headers wherever `moov` is: `mdat` is never read.
+fn read_index(src: &mut dyn MediaSource, size: u64) -> Option<Index> {
     let mut pos = 0u64;
+    let mut ftyp = None;
     while pos + 8 <= size {
         src.seek(SeekFrom::Start(pos)).ok()?;
         let mut head = [0u8; 16];
@@ -333,18 +405,86 @@ fn read_moov(src: &mut dyn MediaSource, size: u64) -> Option<(u64, Vec<u8>)> {
         if len < header {
             return None;
         }
-        if &head[4..8] == b"moov" {
-            let body = len - header;
-            if body > 256 << 20 {
-                return None;
+        match &head[4..8] {
+            b"moov" => {
+                let body = len - header;
+                if body > 256 << 20 {
+                    return None;
+                }
+                let mut moov = vec![0u8; body as usize];
+                src.read_exact(&mut moov).ok()?;
+                return Some(Index { ftyp, moov_start: pos + header, moov });
             }
-            let mut moov = vec![0u8; body as usize];
-            src.read_exact(&mut moov).ok()?;
-            return Some((pos + header, moov));
+            b"ftyp" if ftyp.is_none() && len <= 4096 => {
+                let mut bytes = head[..header as usize].to_vec();
+                bytes.resize(len as usize, 0);
+                src.read_exact(&mut bytes[header as usize..]).ok()?;
+                ftyp = Some(bytes);
+            }
+            _ => {}
         }
-        pos += len;
+        pos = pos.checked_add(len)?;
     }
     None
+}
+
+/// What reading `samples` in order through one forward-moving window needs: how far behind the
+/// furthest byte read so far a sample can start (`back`), and the largest jump past it (`gap`).
+/// Finely interleaved files need a few KiB of each; files written in big per-track chunks (half
+/// a second or more, as phones do) need a chunk's worth; files storing one track after the other
+/// need about the whole file.
+fn read_span<'a>(samples: impl Iterator<Item = &'a SampleRef>) -> (u64, u64) {
+    let (mut back, mut gap, mut furthest) = (0, 0, None::<u64>);
+    for s in samples {
+        if let Some(hi) = furthest {
+            if s.offset >= hi {
+                gap = gap.max(s.offset - hi);
+            } else {
+                back = back.max(hi - s.offset);
+            }
+        }
+        let end = s.offset + s.size;
+        furthest = Some(furthest.map_or(end, |hi| hi.max(end)));
+    }
+    (back, gap)
+}
+
+/// A read window sized for `samples` (see [`read_span`]), at most `max` bytes.
+fn windowed(src: Box<dyn MediaSource>, (back, gap): (u64, u64), max: u64) -> Box<dyn MediaSource> {
+    let chunk = cache::CHUNK as u64;
+    // The window keeps at least 3/4 of its size behind the read position.
+    let window = ((back.min(max) + 2 * chunk) * 4 / 3).max(cache::WINDOW as u64);
+    let read_through = gap.min(max).max(cache::READ_THROUGH);
+    Box::new(CachedSource::with_limits(src, window as usize, read_through))
+}
+
+/// Chooses how samples are read, from where the sample table says they are stored. Local files
+/// seek for free and are read directly. Network sources get one read window shared by all tracks
+/// when the tracks' samples lie close together, so the file streams in order through a single
+/// connection; when they lie far apart, a window and connection per track, so no track waits
+/// for the others' data to download.
+fn plan_readers(src: Box<dyn MediaSource>, samples: &[SampleRef], max_shared_window: u64) -> Vec<Reader> {
+    if src.is_local() {
+        return vec![Reader { stream: None, src }];
+    }
+    let shared = read_span(samples.iter());
+    let mut tracks: Vec<u32> = samples.iter().map(|s| s.stream).collect();
+    tracks.sort_unstable();
+    tracks.dedup();
+    if shared.0 > max_shared_window && tracks.len() > 1 {
+        let others: Option<Vec<_>> = tracks[1..].iter().map(|_| src.reopen()).collect();
+        if let Some(others) = others {
+            return tracks
+                .iter()
+                .zip(std::iter::once(src).chain(others))
+                .map(|(&id, src)| {
+                    let span = read_span(samples.iter().filter(|s| s.stream == id));
+                    Reader { stream: Some(id), src: windowed(src, span, MAX_SHARED_WINDOW) }
+                })
+                .collect();
+        }
+    }
+    vec![Reader { stream: None, src: windowed(src, shared, max_shared_window.max(MAX_SHARED_WINDOW)) }]
 }
 
 /// Child boxes of `data` as (type, payload).
@@ -630,8 +770,16 @@ mod tests {
     /// A source seen as non-local, counting backward seeks: over HTTP each one is a reconnect.
     struct Counting {
         src: FileSource,
+        path: &'static str,
         pos: u64,
         backward: Arc<AtomicUsize>,
+    }
+
+    impl Counting {
+        fn open(path: &'static str) -> Self {
+            let src = FileSource::open(path).unwrap();
+            Counting { src, path, pos: 0, backward: Arc::default() }
+        }
     }
 
     impl Read for Counting {
@@ -666,23 +814,75 @@ mod tests {
         fn description(&self) -> String {
             "counting".into()
         }
+        fn reopen(&self) -> Option<Box<dyn MediaSource>> {
+            let mut other = Counting::open(self.path);
+            other.backward = self.backward.clone();
+            Some(Box::new(other))
+        }
+    }
+
+    fn all_packets(d: &mut Mp4Demuxer) -> Vec<(u32, Duration, Vec<u8>)> {
+        std::iter::from_fn(|| d.next_packet().unwrap()).map(|p| (p.stream, p.pts, p.data)).collect()
+    }
+
+    fn sample(stream: u32, offset: u64, size: u64) -> SampleRef {
+        SampleRef { stream, offset, size, pts: Duration::ZERO, dts: Duration::ZERO, keyframe: false }
+    }
+
+    #[test]
+    fn read_span_measures_how_far_apart_tracks_are_stored() {
+        // Fine interleaving: audio (8 bytes) right after each video sample.
+        let fine = [sample(1, 0, 100), sample(1, 108, 100), sample(2, 100, 8), sample(2, 208, 8)];
+        assert_eq!(read_span(fine.iter()), (108, 8));
+        // Phone-style chunks: 3 video samples, then the audio stored for the same time.
+        let chunks = [sample(1, 0, 1000), sample(2, 3000, 10), sample(1, 1000, 1000), sample(1, 2000, 1000)];
+        assert_eq!(read_span(chunks.iter()), (2010, 2000));
+        // One track's samples alone are read in order.
+        assert_eq!(read_span(chunks.iter().filter(|s| s.stream == 1)), (0, 0));
+        assert_eq!(read_span([].iter()), (0, 0));
+    }
+
+    #[test]
+    fn tracks_stored_far_apart_get_a_reader_each() {
+        // A shared window of 0 bytes is never enough: each track gets its own reader, and the
+        // packets are the same as reading the file directly.
+        let path = "tests/fixtures/av1_aac.mp4";
+        let expected = all_packets(&mut Mp4Demuxer::open(Box::new(FileSource::open(path).unwrap())).unwrap());
+        let src = Counting::open(path);
+        let backward = src.backward.clone();
+        let mut d = Mp4Demuxer::open_with(Box::new(src), 0).unwrap();
+        assert_eq!(d.readers.len(), 2);
+        assert!(d.readers.iter().all(|r| r.stream.is_some()));
+        let at_open = backward.load(Ordering::Relaxed);
+        assert_eq!(all_packets(&mut d), expected);
+        // Apart from each reader positioning itself once, every track reads forward.
+        assert!(backward.load(Ordering::Relaxed) - at_open <= d.readers.len(), "a track read backwards");
+    }
+
+    #[test]
+    fn index_is_parsed_from_memory() {
+        // After the index is read, the file is not walked again from the start.
+        let src = Counting::open("tests/fixtures/h264_aac.mp4");
+        let backward = src.backward.clone();
+        let d = Mp4Demuxer::open(Box::new(src)).unwrap();
+        assert_eq!(backward.load(Ordering::Relaxed), 0);
+        assert_eq!(d.readers.len(), 1);
+        assert!(d.samples.len() > 10);
     }
 
     #[test]
     fn reading_interleaved_audio_and_video_does_not_seek_backwards() {
         // Interleaved storage: decode order jumps back in the file for most packets. Without a
         // read window each jump is a new HTTP connection (see issue #1).
-        let backward = Arc::new(AtomicUsize::new(0));
-        let src = Counting {
-            src: FileSource::open("tests/fixtures/av1_aac.mp4").unwrap(),
-            pos: 0,
-            backward: backward.clone(),
-        };
+        let src = Counting::open("tests/fixtures/av1_aac.mp4");
+        let backward = src.backward.clone();
         let mut d = Mp4Demuxer::open(Box::new(src)).unwrap();
         let jumps = d.samples.windows(2).filter(|w| w[1].offset < w[0].offset).count();
         assert!(jumps > 10, "fixture should be interleaved, found {jumps} backward jumps");
+        // The first packet positions the window (after the index, wherever that was).
+        d.next_packet().unwrap();
         let at_open = backward.load(Ordering::Relaxed);
-        let mut packets = 0;
+        let mut packets = 1;
         while d.next_packet().unwrap().is_some() {
             packets += 1;
         }

@@ -3,22 +3,27 @@
 //! Demuxers such as MP4 read samples in decode order, which is not the order they are stored
 //! in: audio and video are interleaved in the file, so consecutive packets often seek a few
 //! KiB backwards. Over HTTP every such seek outside the source's own cache is a new
-//! connection. This wrapper keeps the most recently read [`WINDOW`] bytes and serves backward
-//! seeks from memory.
+//! connection. This wrapper keeps the most recently read bytes (a window of [`WINDOW`] by
+//! default, sized by the caller when it knows the file's layout) and serves backward seeks from
+//! memory.
 
 use std::io::{self, Read, Seek, SeekFrom};
 
 use super::MediaSource;
 
-/// Bytes kept behind the read position.
-const WINDOW: usize = 1 << 20;
+/// Default bytes kept behind the read position.
+pub(crate) const WINDOW: usize = 1 << 20;
 /// Granularity of reads while filling or sliding the window.
-const CHUNK: usize = 64 * 1024;
-/// A jump this far past the window reads through the gap and keeps the window; further is a seek.
-const READ_THROUGH: u64 = 256 * 1024;
+pub(crate) const CHUNK: usize = 64 * 1024;
+/// Default jump past the window that is read through (keeping the window); further is a seek.
+pub(crate) const READ_THROUGH: u64 = 256 * 1024;
 
 pub(crate) struct CachedSource {
     src: Box<dyn MediaSource>,
+    /// Most bytes kept. When full, the oldest quarter is dropped at once (dropping one chunk at a
+    /// time would move the whole window for every chunk read), so at least 3/4 of it stays.
+    window: usize,
+    read_through: u64,
     /// `buf[0]` is at this offset in the source.
     buf: Vec<u8>,
     start: u64,
@@ -30,8 +35,15 @@ pub(crate) struct CachedSource {
 }
 
 impl CachedSource {
+    #[cfg(test)]
     pub(crate) fn new(src: Box<dyn MediaSource>) -> Self {
-        Self { src, buf: Vec::new(), start: 0, pos: 0, src_pos: None, eof: false }
+        Self::with_limits(src, WINDOW, READ_THROUGH)
+    }
+
+    /// A window of `window` bytes that reads through forward jumps of up to `read_through`.
+    pub(crate) fn with_limits(src: Box<dyn MediaSource>, window: usize, read_through: u64) -> Self {
+        let window = window.max(2 * CHUNK);
+        Self { src, window, read_through, buf: Vec::new(), start: 0, pos: 0, src_pos: None, eof: false }
     }
 
     /// Makes `self.pos` readable, reading from the source only when it is outside the window.
@@ -44,13 +56,13 @@ impl CachedSource {
             return Ok(());
         }
         let gap = self.pos.checked_sub(end);
-        if !self.buf.is_empty() && !self.eof && gap.is_some_and(|g| g <= READ_THROUGH) {
+        if !self.buf.is_empty() && !self.eof && gap.is_some_and(|g| g <= self.read_through) {
             // Reading on from the end of the window, or from just past it: slide it instead of
             // seeking. Interleaved tracks read just past the end and then back inside the window,
             // which would be a new connection if the window were dropped here.
             while self.start + self.buf.len() as u64 <= self.pos && !self.eof {
-                if self.buf.len() + CHUNK > WINDOW {
-                    let drop = self.buf.len() + CHUNK - WINDOW;
+                if self.buf.len() + CHUNK > self.window {
+                    let drop = (self.buf.len() + CHUNK - self.window).max(self.window / 4);
                     self.buf.drain(..drop);
                     self.start += drop as u64;
                 }
@@ -58,24 +70,30 @@ impl CachedSource {
             }
             return Ok(());
         }
-        // A seek outside the window: start a new one at the read position.
-        if self.src_pos != Some(self.pos) {
-            self.src.seek(SeekFrom::Start(self.pos))?;
-            self.src_pos = Some(self.pos);
+        // A seek outside the window: start a new one a chunk before the read position, so the
+        // other tracks' samples stored just before it (which decode order often reads next) are
+        // in it too.
+        let start = self.pos.saturating_sub(CHUNK as u64);
+        if self.src_pos != Some(start) {
+            self.src.seek(SeekFrom::Start(start))?;
+            self.src_pos = Some(start);
         }
         self.buf.clear();
-        self.start = self.pos;
+        self.start = start;
         self.eof = false;
-        while self.buf.len() < WINDOW && !self.eof {
+        // At most the default window: a larger one grows as reads go on. Filling all of it here
+        // would download it before the first byte is returned.
+        while self.buf.len() < self.window.min(WINDOW) && !self.eof {
             self.read_chunk()?;
         }
         Ok(())
+
     }
 
     /// Appends up to one [`CHUNK`] from the source to the window.
     fn read_chunk(&mut self) -> io::Result<()> {
         let old = self.buf.len();
-        let want = (old + CHUNK).min(WINDOW);
+        let want = (old + CHUNK).min(self.window);
         self.buf.resize(want, 0);
         let n = match self.src.read(&mut self.buf[old..want]) {
             Ok(n) => n,
