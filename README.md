@@ -40,6 +40,9 @@ if let Some(frame) = player.current_frame() { /* draw it */ }
   10-bit 4:2:0) and VP8 decode on the GPU through VA-API, libva loaded at runtime. VA-API leaves
   the stream's headers, picture order and references to the application; ours are checked
   picture by picture against a software decoder, and against what ffmpeg sends the driver.
+  VP9 streams that change size between keyframes (resizing, SVC) stay on the GPU; a picture
+  the GPU can't take hands the rest of the stream to the CPU from the last keyframe. On an
+  AMD Vega GPU, every libvpx resize and SVC conformance stream decodes frame for frame.
   HEVC and AV1 next.
 - **NVIDIA GPUs on Linux:** H.264, HEVC, VP8, VP9 and AV1 (8- and 10-bit) decode on the GPU
   through NVDEC, scaled to your display size on the GPU. Loaded from the driver at runtime:
@@ -78,7 +81,7 @@ if let Some(frame) = player.current_frame() { /* draw it */ }
 
 ```toml
 [dependencies]
-alhazen-core = "0.7"
+alhazen-core = "0.8"
 
 # Decoding unoptimized is many times slower than real time: optimize the decoders even in
 # debug builds.
