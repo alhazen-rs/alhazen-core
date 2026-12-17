@@ -4,9 +4,14 @@
 //! (`ALHAZEN_VAAPI_ANY_DRIVER=1` takes any driver, to test this backend anywhere).
 //!
 //! VA-API decodes slices and nothing else: reading the stream's headers, picture order,
-//! references and output order are ours ([`h264`]). H.264 so far (progressive, 8-bit 4:2:0).
+//! references and output order are ours ([`h264`], [`vp8`], [`vp9`]). H.264 (progressive), VP8 and
+//! VP9 so far, 4:2:0: 8-bit, and 10-bit VP9 where the GPU has it.
 
 pub mod h264;
+pub mod vp8;
+mod vp8_tables;
+pub mod vp9;
+mod vp9_tables;
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
 mod backend;
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
@@ -14,7 +19,15 @@ mod decoder;
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
 mod display;
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
+mod h264_decoder;
+#[cfg(all(target_os = "linux", feature = "vaapi"))]
+mod session;
+#[cfg(all(target_os = "linux", feature = "vaapi"))]
 mod sys;
+#[cfg(all(target_os = "linux", feature = "vaapi"))]
+mod vp8_decoder;
+#[cfg(all(target_os = "linux", feature = "vaapi"))]
+mod vp9_decoder;
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
 pub use backend::VaapiBackend;
 #[cfg(all(target_os = "linux", feature = "vaapi"))]

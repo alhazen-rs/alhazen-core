@@ -10,23 +10,34 @@ use crate::source::MediaSource;
 use crate::{Error, Result};
 
 use super::decoder::VaapiVideoDecoder;
-use super::display::{caps, h264_profile};
+use super::display::{Caps, caps, h264_profile};
+use super::sys::{VAProfileVP8Version0_3, VAProfileVP9Profile0, VAProfileVP9Profile2};
 
 struct Gpu;
 
 impl Catalogue for Gpu {
     fn has_decoder(&self, codec: HwCodec, _hardware_only: bool) -> bool {
-        // H.264 so far; HEVC, VP9 and AV1 come next.
-        codec == HwCodec::H264 && caps().is_some_and(|c| h264_profile(100, 0, &c.profiles).is_some() || h264_profile(77, 0, &c.profiles).is_some())
+        // HEVC and AV1 come next.
+        let has = |c: &Caps| match codec {
+            HwCodec::H264 => h264_profile(100, 0, &c.profiles).is_some() || h264_profile(77, 0, &c.profiles).is_some(),
+            HwCodec::Vp8 => c.profiles.contains(&VAProfileVP8Version0_3),
+            HwCodec::Vp9 => c.profiles.contains(&VAProfileVP9Profile0),
+            _ => false,
+        };
+        caps().is_some_and(has)
     }
 }
 
-/// 8-bit 4:2:0 in a profile the GPU has (as far as the setup data tells; anything missed fails
-/// at the first keyframe and the next backend takes over).
+/// 4:2:0 in a profile the GPU has: 8-bit, or 10-bit VP9 (as far as the setup data tells;
+/// anything missed fails at the first keyframe and the next backend takes over).
 fn fits(stream: &StreamInfo) -> bool {
     let format = profile::format(stream).unwrap_or(Format { bit_depth: 8, chroma: Chroma::Yuv420 });
-    if format.chroma != Chroma::Yuv420 || format.bit_depth != 8 {
+    let ten_bit_vp9 = format.bit_depth == 10 && HwCodec::of(stream) == Some(HwCodec::Vp9) && caps().is_some_and(|c| c.profiles.contains(&VAProfileVP9Profile2));
+    if format.chroma != Chroma::Yuv420 || (format.bit_depth != 8 && !ten_bit_vp9) {
         return false;
+    }
+    if HwCodec::of(stream) != Some(HwCodec::H264) {
+        return true;
     }
     // avcC's second byte is the profile.
     let profile_idc = stream.extradata.as_deref().and_then(|c| c.get(1)).map_or(100, |p| u32::from(*p));
@@ -60,7 +71,7 @@ impl Backend for VaapiBackend {
     fn supports_video(&self, stream: &StreamInfo) -> bool {
         select::claims(stream, &Gpu, self.prefer_hardware) && fits(stream)
     }
-    fn open_video_decoder(&self, stream: &StreamInfo, _threads: usize, _prefs: crate::output::OutputPrefs) -> Result<Box<dyn VideoDecoder>> {
-        Ok(Box::new(VaapiVideoDecoder::new(stream)?))
+    fn open_video_decoder(&self, stream: &StreamInfo, _threads: usize, prefs: crate::output::OutputPrefs) -> Result<Box<dyn VideoDecoder>> {
+        Ok(Box::new(VaapiVideoDecoder::new(stream, prefs)?))
     }
 }

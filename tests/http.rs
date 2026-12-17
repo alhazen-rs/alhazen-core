@@ -81,34 +81,45 @@ fn range_server_is_seekable_with_known_length() {
     assert_eq!(&buf, &bytes[4..20]);
 }
 
+/// How the test MP4 is laid out.
 #[cfg(feature = "native")]
-fn large_interleaved_mp4() -> Option<Vec<u8>> {
+#[derive(Clone, Copy, Debug)]
+enum Layout {
+    /// `moov` (the sample index) first, samples finely interleaved (ffmpeg `+faststart`).
+    Faststart,
+    /// `moov` after the media data, as phones and recorders write it.
+    MoovAtEnd,
+    /// As a phone writes it: `moov` at the end and half-second chunks per track at a high bitrate,
+    /// so one video chunk is larger than the read window.
+    PhoneChunks,
+}
+
+#[cfg(feature = "native")]
+fn large_interleaved_mp4(layout: Layout) -> Option<Vec<u8>> {
     // Larger than HttpSource's 256 KiB head cache, so pre-fix every backward seek reconnects.
-    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("http_interleaved.mp4");
+    let (name, source, extra): (&str, &str, &[&str]) = match layout {
+        Layout::Faststart => (
+            "http_interleaved.mp4",
+            "testsrc2=size=1920x1080:rate=30:duration=3",
+            &["-crf", "23", "-movflags", "+faststart"],
+        ),
+        Layout::MoovAtEnd => ("http_interleaved_moov_at_end.mp4", "testsrc2=size=1920x1080:rate=30:duration=3", &["-crf", "23"]),
+        Layout::PhoneChunks => (
+            "http_phone_chunks.mp4",
+            // Noise keeps the bitrate up (~37 Mbit/s, a 4K phone recording): each half-second
+            // video chunk is ~2.3 MB, larger than the default read window.
+            "testsrc2=size=1920x1080:rate=30:duration=4,noise=alls=10:allf=t",
+            &["-crf", "23", "-chunk_duration", "500000"],
+        ),
+    };
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     if !path.exists() {
         let ok = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-            .arg("testsrc2=size=1920x1080:rate=30:duration=3")
-            .args(["-f", "lavfi", "-i"])
-            .arg("sine=frequency=440:sample_rate=48000:duration=3")
-            .args([
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "23",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-                "-ac",
-                "2",
-                "-movflags",
-                "+faststart",
-            ])
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", source, "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:sample_rate=48000:duration=4")
+            .args(["-shortest", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"])
+            .args(["-c:a", "aac", "-b:a", "128k", "-ac", "2"])
+            .args(extra)
             .arg(&path)
             .status()
             .ok()?
@@ -127,12 +138,11 @@ fn large_interleaved_mp4() -> Option<Vec<u8>> {
 }
 
 #[cfg(feature = "native")]
-#[test]
-fn mp4_over_http_does_not_reconnect_for_every_packet() {
+fn mp4_over_http_reconnects(layout: Layout) {
     // Interleaved audio/video makes the MP4 demuxer seek backwards between samples; without a
     // read window each one drops the body and connects again (issue #1).
     use alhazen_core::demux::{Demuxer, Mp4Demuxer};
-    let Some(bytes) = large_interleaved_mp4() else {
+    let Some(bytes) = large_interleaved_mp4(layout) else {
         eprintln!("skipped: no ffmpeg or libx264");
         return;
     };
@@ -146,8 +156,31 @@ fn mp4_over_http_does_not_reconnect_for_every_packet() {
         packets += 1;
     }
     assert!(packets > 100, "{packets} packets");
-    let reconnects = requests.lock().unwrap().len() - at_open;
+    let log = requests.lock().unwrap();
+    let reconnects = log.len() - at_open;
+    eprintln!("{layout:?}: {at_open} requests at open, {reconnects} while reading {packets} packets");
     assert!(reconnects < 25, "{reconnects} reconnects while reading {packets} packets");
+    // The index is read once, wherever it is: the first request, plus one jump past the media
+    // data when it comes after it.
+    assert!(at_open <= 2, "{at_open} requests to read the index");
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn mp4_over_http_does_not_reconnect_for_every_packet() {
+    mp4_over_http_reconnects(Layout::Faststart);
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn mp4_with_moov_at_end_over_http_does_not_reconnect_for_every_packet() {
+    mp4_over_http_reconnects(Layout::MoovAtEnd);
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn mp4_with_phone_sized_chunks_over_http_does_not_reconnect_for_every_packet() {
+    mp4_over_http_reconnects(Layout::PhoneChunks);
 }
 
 #[test]

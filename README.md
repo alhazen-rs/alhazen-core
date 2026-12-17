@@ -36,10 +36,14 @@ if let Some(frame) = player.current_frame() { /* draw it */ }
 - **Apple's decoders on macOS:** H.264 and HEVC (8- and 10-bit) on the GPU through
   VideoToolbox, plus AV1, VP9 and ProRes on Macs with hardware for them; ALAC, AC-3, E-AC-3 and
   xHE-AAC through AudioToolbox. Nothing to install (Apple Silicon, macOS 12 or later).
-- **AMD and Intel GPUs on Linux:** H.264 (8-bit 4:2:0, progressive and MBAFF) decodes on the
-  GPU through VA-API, libva loaded at runtime. VA-API leaves the stream's headers, picture
-  order and references to the application; ours are checked picture by picture against a
-  software decoder. HEVC, VP9 and AV1 next.
+- **AMD and Intel GPUs on Linux:** H.264 (8-bit 4:2:0, progressive and MBAFF), VP9 (8- and
+  10-bit 4:2:0) and VP8 decode on the GPU through VA-API, libva loaded at runtime. VA-API leaves
+  the stream's headers, picture order and references to the application; ours are checked
+  picture by picture against a software decoder, and against what ffmpeg sends the driver.
+  VP9 streams that change size between keyframes (resizing, SVC) stay on the GPU; a picture
+  the GPU can't take hands the rest of the stream to the CPU from the last keyframe. On an
+  AMD Vega GPU, every libvpx resize and SVC conformance stream decodes frame for frame.
+  HEVC and AV1 next.
 - **NVIDIA GPUs on Linux:** H.264, HEVC, VP8, VP9 and AV1 (8- and 10-bit) decode on the GPU
   through NVDEC, scaled to your display size on the GPU. Loaded from the driver at runtime:
   nothing to install or build.
@@ -77,7 +81,7 @@ if let Some(frame) = player.current_frame() { /* draw it */ }
 
 ```toml
 [dependencies]
-alhazen-core = "0.7"
+alhazen-core = "0.8"
 
 # Decoding unoptimized is many times slower than real time: optimize the decoders even in
 # debug builds.
@@ -153,12 +157,13 @@ lines for the player entity and the element.
 
 ## External SRT subtitles
 
-Parse a UTF-8 sidecar once, then query it at the player's media position on each redraw:
+Parse a sidecar once, then query it at the player's media position on each redraw:
 
 ```rust
 use alhazen_core::subtitle::SubtitleTrack;
 
-let track = SubtitleTrack::from_srt(&std::fs::read_to_string("movie.srt")?);
+// Any encoding: UTF-8, UTF-16, or legacy ones such as Windows-1256 (Arabic), detected.
+let track = SubtitleTrack::from_srt_bytes(&std::fs::read("movie.srt")?);
 // Broken cues are left out; the rest plays. `track.skipped()` lists them (line and reason).
 
 // In the render loop, draw every active cue, including overlapping dialogue.
@@ -167,9 +172,10 @@ for cue in track.active_at(player.position()) {
 }
 ```
 
-The file must be UTF-8: `read_to_string` fails on anything else. Many subtitles, Arabic ones
-especially, are still in an older encoding such as Windows-1256, so convert those to UTF-8 first
-(for example with the `encoding_rs` crate) before handing the text to `from_srt`.
+`from_srt_bytes` reads the file in whatever encoding it was saved in: UTF-8 or UTF-16 (with or
+without a byte order mark), or a legacy encoding such as Windows-1256 (Arabic), Windows-1251
+(Cyrillic) or GBK, guessed the way Firefox guesses unlabeled pages. Text you already have as a
+`&str` goes to `from_srt`.
 
 Replace the displayed subtitles with the query result, clearing them when it is empty.
 Seeking and speed changes need no separate subtitle clock. The application chooses
@@ -248,8 +254,8 @@ if let Some(m) = player.metadata() {
 | Codec | Pure Rust (all platforms) | Windows (Media Foundation) | macOS (VideoToolbox) | Linux, NVIDIA (NVDEC) | Linux, AMD/Intel (VA-API) | User's ffmpeg |
 |---|---|---|---|---|---|---|
 | AV1 | ✅ rav1d | ✅ GPU¹ | ✅ GPU¹ ³ | ✅ GPU¹ | | ✅ |
-| VP9 | ✅ vp9-mt, multi-threaded | ✅ GPU¹ | ✅ GPU¹ ³ | ✅ GPU¹ | | ✅ |
-| VP8 | ✅ oximedia-codec | | | ✅ GPU¹ | | ✅ |
+| VP9 | ✅ vp9-mt, multi-threaded | ✅ GPU¹ | ✅ GPU¹ ³ | ✅ GPU¹ | ✅ GPU¹ | ✅ |
+| VP8 | ✅ oximedia-codec | | | ✅ GPU¹ | ✅ GPU¹ (Intel) | ✅ |
 | Apple ProRes (422, 4444, interlaced) | ✅ oxideav-prores | | ✅ GPU¹ ³ | | | ✅ |
 | H.264 / AVC | | ✅ GPU or software | ✅ GPU | ✅ GPU | ✅ GPU⁴ | ✅ |
 | H.265 / HEVC | | ✅ GPU² | ✅ GPU | ✅ GPU | | ✅ |
@@ -294,7 +300,7 @@ Each stream is offered to the backends in priority order; the first that claims 
 | `media-foundation` | Windows | H.264/HEVC/audio whenever Windows has a decoder. VP9/AV1 only with a GPU decoder (Windows' software ones are no faster than ours). |
 | `videotoolbox` | macOS | H.264/HEVC always; AV1/VP9/ProRes only with a hardware decoder. Audio only where the pure-Rust decoders have none (ALAC, AC-3, E-AC-3, xHE-AAC). |
 | `nvdec` | Linux, NVIDIA | Video the GPU decodes at the stream's size. VP8/VP9/AV1 only with `prefer_hardware` (otherwise after `native`). |
-| `vaapi` | Linux, AMD/Intel | H.264 the GPU decodes (8-bit 4:2:0, frames). NVIDIA's VA-API driver is left to `nvdec`. |
+| `vaapi` | Linux, AMD/Intel | H.264 (8-bit 4:2:0, frames), VP9 (8- and 10-bit 4:2:0) and VP8 the GPU decodes, at sizes its driver takes. NVIDIA's VA-API driver is left to `nvdec`. |
 | `native` | all | The pure-Rust decoders. |
 | `ffmpeg-cli` | all | Whatever the user's `ffmpeg -decoders` lists. GPU decoding with `-hwaccel auto`. |
 

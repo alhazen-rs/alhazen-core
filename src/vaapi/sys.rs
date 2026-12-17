@@ -150,6 +150,7 @@ pub const VA_MAJOR_VERSION: u32 = 1;
 pub const VA_MINOR_VERSION: u32 = 24;
 pub const VA_STATUS_SUCCESS: u32 = 0;
 pub const VA_RT_FORMAT_YUV420: u32 = 1;
+pub const VA_RT_FORMAT_YUV420_10: u32 = 0x100;
 pub const VA_INVALID_ID: u32 = 4294967295;
 pub const VA_INVALID_SURFACE: u32 = 4294967295;
 pub const VA_SURFACE_ATTRIB_SETTABLE: u32 = 2;
@@ -162,6 +163,8 @@ pub const VA_PICTURE_H264_SHORT_TERM_REFERENCE: u32 = 8;
 pub const VA_PICTURE_H264_LONG_TERM_REFERENCE: u32 = 16;
 pub const VA_PICTURE_H264_NON_EXISTING: u32 = 32;
 pub const VA_FOURCC_NV12: u32 = 842094158;
+/// 'P010': 4:2:0, 16-bit samples with the 10-bit value in the high bits.
+pub const VA_FOURCC_P010: u32 = 0x3031_3050;
 pub type VADisplay = *mut ::core::ffi::c_void;
 pub type VAStatus = ::core::ffi::c_int;
 pub const VAProfileNone: VAProfile = -1;
@@ -1654,6 +1657,1864 @@ const _: () = {
 };
 pub type VAImage = _VAImage;
 
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct _VABoolCoderContextVPX {
+    pub range: u8,
+    pub value: u8,
+    pub count: u8,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _VABoolCoderContextVPX"][::core::mem::size_of::<_VABoolCoderContextVPX>() - 3usize];
+    ["Alignment of _VABoolCoderContextVPX"]
+        [::core::mem::align_of::<_VABoolCoderContextVPX>() - 1usize];
+    ["Offset of field: _VABoolCoderContextVPX::range"]
+        [::core::mem::offset_of!(_VABoolCoderContextVPX, range) - 0usize];
+    ["Offset of field: _VABoolCoderContextVPX::value"]
+        [::core::mem::offset_of!(_VABoolCoderContextVPX, value) - 1usize];
+    ["Offset of field: _VABoolCoderContextVPX::count"]
+        [::core::mem::offset_of!(_VABoolCoderContextVPX, count) - 2usize];
+};
+#[repr(C)]
+pub struct _VAPictureParameterBufferVP8 {
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub last_ref_frame: VASurfaceID,
+    pub golden_ref_frame: VASurfaceID,
+    pub alt_ref_frame: VASurfaceID,
+    pub out_of_loop_frame: VASurfaceID,
+    pub pic_fields: _VAPictureParameterBufferVP8__bindgen_ty_1,
+    pub mb_segment_tree_probs: [u8; 3usize],
+    pub loop_filter_level: [u8; 4usize],
+    pub loop_filter_deltas_ref_frame: [i8; 4usize],
+    pub loop_filter_deltas_mode: [i8; 4usize],
+    pub prob_skip_false: u8,
+    pub prob_intra: u8,
+    pub prob_last: u8,
+    pub prob_gf: u8,
+    pub y_mode_probs: [u8; 4usize],
+    pub uv_mode_probs: [u8; 3usize],
+    pub mv_probs: [[u8; 19usize]; 2usize],
+    pub bool_coder_ctx: VABoolCoderContextVPX,
+    pub va_reserved: [u32; 4usize],
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union _VAPictureParameterBufferVP8__bindgen_ty_1 {
+    pub bits: _VAPictureParameterBufferVP8__bindgen_ty_1__bindgen_ty_1,
+    pub value: u32,
+}
+#[repr(C)]
+#[repr(align(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct _VAPictureParameterBufferVP8__bindgen_ty_1__bindgen_ty_1 {
+    pub _bitfield_align_1: [u8; 0],
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 3usize]>,
+    pub __bindgen_padding_0: u8,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _VAPictureParameterBufferVP8__bindgen_ty_1__bindgen_ty_1"][::core::mem::size_of::<
+        _VAPictureParameterBufferVP8__bindgen_ty_1__bindgen_ty_1,
+    >() - 4usize];
+    ["Alignment of _VAPictureParameterBufferVP8__bindgen_ty_1__bindgen_ty_1"][::core::mem::align_of::<
+        _VAPictureParameterBufferVP8__bindgen_ty_1__bindgen_ty_1,
+    >() - 4usize];
+};
+impl _VAPictureParameterBufferVP8__bindgen_ty_1__bindgen_ty_1 {
+    #[inline]
+    pub fn key_frame(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(0usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_key_frame(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(0usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn key_frame_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 3usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                0usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_key_frame_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 3usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                0usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn version(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(1usize, 3u8) as u32) }
+    }
+    #[inline]
+    pub fn set_version(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(1usize, 3u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn version_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 3usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                1usize,
+                3u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_version_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 3usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                1usize,
+                3u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn segmentation_enabled(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(4usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_segmentation_enabled(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(4usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn segmentation_enabled_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 3usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                4usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_segmentation_enabled_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 3usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                4usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn update_mb_segmentation_map(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(5usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_update_mb_segmentation_map(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(5usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn update_mb_segmentation_map_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 3usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                5usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_update_mb_segmentation_map_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 3usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                5usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn update_segment_feature_data(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(6usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_update_segment_feature_data(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(6usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn update_segment_feature_data_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 3usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                6usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_update_segment_feature_data_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 3usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                6usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn filter_type(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(7usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_filter_type(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(7usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn filter_type_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 3usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                7usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_filter_type_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 3usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                7usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn sharpness_level(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(8usize, 3u8) as u32) }
+    }
+    #[inline]
+    pub fn set_sharpness_level(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(8usize, 3u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn sharpness_level_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 3usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                8usize,
+                3u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_sharpness_level_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 3usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                8usize,
+                3u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn loop_filter_adj_enable(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(11usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_loop_filter_adj_enable(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(11usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn loop_filter_adj_enable_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 3usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                11usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_loop_filter_adj_enable_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 3usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                11usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn mode_ref_lf_delta_update(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(12usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_mode_ref_lf_delta_update(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(12usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn mode_ref_lf_delta_update_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 3usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                12usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_mode_ref_lf_delta_update_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 3usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                12usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn sign_bias_golden(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(13usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_sign_bias_golden(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(13usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn sign_bias_golden_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 3usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                13usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_sign_bias_golden_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 3usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                13usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn sign_bias_alternate(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(14usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_sign_bias_alternate(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(14usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn sign_bias_alternate_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 3usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                14usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_sign_bias_alternate_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 3usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                14usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn mb_no_coeff_skip(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(15usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_mb_no_coeff_skip(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(15usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn mb_no_coeff_skip_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 3usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                15usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_mb_no_coeff_skip_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 3usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                15usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn loop_filter_disable(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(16usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_loop_filter_disable(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(16usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn loop_filter_disable_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 3usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                16usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_loop_filter_disable_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 3usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                16usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn new_bitfield_1(
+        key_frame: u32,
+        version: u32,
+        segmentation_enabled: u32,
+        update_mb_segmentation_map: u32,
+        update_segment_feature_data: u32,
+        filter_type: u32,
+        sharpness_level: u32,
+        loop_filter_adj_enable: u32,
+        mode_ref_lf_delta_update: u32,
+        sign_bias_golden: u32,
+        sign_bias_alternate: u32,
+        mb_no_coeff_skip: u32,
+        loop_filter_disable: u32,
+    ) -> __BindgenBitfieldUnit<[u8; 3usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 3usize]> = Default::default();
+        __bindgen_bitfield_unit.set(0usize, 1u8, {
+            let key_frame: u32 = unsafe { ::core::mem::transmute(key_frame) };
+            key_frame as u64
+        });
+        __bindgen_bitfield_unit.set(1usize, 3u8, {
+            let version: u32 = unsafe { ::core::mem::transmute(version) };
+            version as u64
+        });
+        __bindgen_bitfield_unit.set(4usize, 1u8, {
+            let segmentation_enabled: u32 = unsafe { ::core::mem::transmute(segmentation_enabled) };
+            segmentation_enabled as u64
+        });
+        __bindgen_bitfield_unit.set(5usize, 1u8, {
+            let update_mb_segmentation_map: u32 =
+                unsafe { ::core::mem::transmute(update_mb_segmentation_map) };
+            update_mb_segmentation_map as u64
+        });
+        __bindgen_bitfield_unit.set(6usize, 1u8, {
+            let update_segment_feature_data: u32 =
+                unsafe { ::core::mem::transmute(update_segment_feature_data) };
+            update_segment_feature_data as u64
+        });
+        __bindgen_bitfield_unit.set(7usize, 1u8, {
+            let filter_type: u32 = unsafe { ::core::mem::transmute(filter_type) };
+            filter_type as u64
+        });
+        __bindgen_bitfield_unit.set(8usize, 3u8, {
+            let sharpness_level: u32 = unsafe { ::core::mem::transmute(sharpness_level) };
+            sharpness_level as u64
+        });
+        __bindgen_bitfield_unit.set(11usize, 1u8, {
+            let loop_filter_adj_enable: u32 =
+                unsafe { ::core::mem::transmute(loop_filter_adj_enable) };
+            loop_filter_adj_enable as u64
+        });
+        __bindgen_bitfield_unit.set(12usize, 1u8, {
+            let mode_ref_lf_delta_update: u32 =
+                unsafe { ::core::mem::transmute(mode_ref_lf_delta_update) };
+            mode_ref_lf_delta_update as u64
+        });
+        __bindgen_bitfield_unit.set(13usize, 1u8, {
+            let sign_bias_golden: u32 = unsafe { ::core::mem::transmute(sign_bias_golden) };
+            sign_bias_golden as u64
+        });
+        __bindgen_bitfield_unit.set(14usize, 1u8, {
+            let sign_bias_alternate: u32 = unsafe { ::core::mem::transmute(sign_bias_alternate) };
+            sign_bias_alternate as u64
+        });
+        __bindgen_bitfield_unit.set(15usize, 1u8, {
+            let mb_no_coeff_skip: u32 = unsafe { ::core::mem::transmute(mb_no_coeff_skip) };
+            mb_no_coeff_skip as u64
+        });
+        __bindgen_bitfield_unit.set(16usize, 1u8, {
+            let loop_filter_disable: u32 = unsafe { ::core::mem::transmute(loop_filter_disable) };
+            loop_filter_disable as u64
+        });
+        __bindgen_bitfield_unit
+    }
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _VAPictureParameterBufferVP8__bindgen_ty_1"]
+        [::core::mem::size_of::<_VAPictureParameterBufferVP8__bindgen_ty_1>() - 4usize];
+    ["Alignment of _VAPictureParameterBufferVP8__bindgen_ty_1"]
+        [::core::mem::align_of::<_VAPictureParameterBufferVP8__bindgen_ty_1>() - 4usize];
+    ["Offset of field: _VAPictureParameterBufferVP8__bindgen_ty_1::bits"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8__bindgen_ty_1, bits) - 0usize];
+    ["Offset of field: _VAPictureParameterBufferVP8__bindgen_ty_1::value"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8__bindgen_ty_1, value) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _VAPictureParameterBufferVP8"]
+        [::core::mem::size_of::<_VAPictureParameterBufferVP8>() - 112usize];
+    ["Alignment of _VAPictureParameterBufferVP8"]
+        [::core::mem::align_of::<_VAPictureParameterBufferVP8>() - 4usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::frame_width"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, frame_width) - 0usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::frame_height"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, frame_height) - 4usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::last_ref_frame"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, last_ref_frame) - 8usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::golden_ref_frame"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, golden_ref_frame) - 12usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::alt_ref_frame"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, alt_ref_frame) - 16usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::out_of_loop_frame"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, out_of_loop_frame) - 20usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::pic_fields"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, pic_fields) - 24usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::mb_segment_tree_probs"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, mb_segment_tree_probs) - 28usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::loop_filter_level"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, loop_filter_level) - 31usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::loop_filter_deltas_ref_frame"][::core::mem::offset_of!(
+        _VAPictureParameterBufferVP8,
+        loop_filter_deltas_ref_frame
+    ) - 35usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::loop_filter_deltas_mode"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, loop_filter_deltas_mode) - 39usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::prob_skip_false"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, prob_skip_false) - 43usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::prob_intra"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, prob_intra) - 44usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::prob_last"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, prob_last) - 45usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::prob_gf"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, prob_gf) - 46usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::y_mode_probs"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, y_mode_probs) - 47usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::uv_mode_probs"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, uv_mode_probs) - 51usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::mv_probs"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, mv_probs) - 54usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::bool_coder_ctx"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, bool_coder_ctx) - 92usize];
+    ["Offset of field: _VAPictureParameterBufferVP8::va_reserved"]
+        [::core::mem::offset_of!(_VAPictureParameterBufferVP8, va_reserved) - 96usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct _VASliceParameterBufferVP8 {
+    pub slice_data_size: u32,
+    pub slice_data_offset: u32,
+    pub slice_data_flag: u32,
+    pub macroblock_offset: u32,
+    pub num_of_partitions: u8,
+    pub partition_size: [u32; 9usize],
+    pub va_reserved: [u32; 4usize],
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _VASliceParameterBufferVP8"]
+        [::core::mem::size_of::<_VASliceParameterBufferVP8>() - 72usize];
+    ["Alignment of _VASliceParameterBufferVP8"]
+        [::core::mem::align_of::<_VASliceParameterBufferVP8>() - 4usize];
+    ["Offset of field: _VASliceParameterBufferVP8::slice_data_size"]
+        [::core::mem::offset_of!(_VASliceParameterBufferVP8, slice_data_size) - 0usize];
+    ["Offset of field: _VASliceParameterBufferVP8::slice_data_offset"]
+        [::core::mem::offset_of!(_VASliceParameterBufferVP8, slice_data_offset) - 4usize];
+    ["Offset of field: _VASliceParameterBufferVP8::slice_data_flag"]
+        [::core::mem::offset_of!(_VASliceParameterBufferVP8, slice_data_flag) - 8usize];
+    ["Offset of field: _VASliceParameterBufferVP8::macroblock_offset"]
+        [::core::mem::offset_of!(_VASliceParameterBufferVP8, macroblock_offset) - 12usize];
+    ["Offset of field: _VASliceParameterBufferVP8::num_of_partitions"]
+        [::core::mem::offset_of!(_VASliceParameterBufferVP8, num_of_partitions) - 16usize];
+    ["Offset of field: _VASliceParameterBufferVP8::partition_size"]
+        [::core::mem::offset_of!(_VASliceParameterBufferVP8, partition_size) - 20usize];
+    ["Offset of field: _VASliceParameterBufferVP8::va_reserved"]
+        [::core::mem::offset_of!(_VASliceParameterBufferVP8, va_reserved) - 56usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct _VAProbabilityDataBufferVP8 {
+    pub dct_coeff_probs: [[[[u8; 11usize]; 3usize]; 8usize]; 4usize],
+    pub va_reserved: [u32; 4usize],
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _VAProbabilityDataBufferVP8"]
+        [::core::mem::size_of::<_VAProbabilityDataBufferVP8>() - 1072usize];
+    ["Alignment of _VAProbabilityDataBufferVP8"]
+        [::core::mem::align_of::<_VAProbabilityDataBufferVP8>() - 4usize];
+    ["Offset of field: _VAProbabilityDataBufferVP8::dct_coeff_probs"]
+        [::core::mem::offset_of!(_VAProbabilityDataBufferVP8, dct_coeff_probs) - 0usize];
+    ["Offset of field: _VAProbabilityDataBufferVP8::va_reserved"]
+        [::core::mem::offset_of!(_VAProbabilityDataBufferVP8, va_reserved) - 1056usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct _VAIQMatrixBufferVP8 {
+    pub quantization_index: [[u16; 6usize]; 4usize],
+    pub va_reserved: [u32; 4usize],
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _VAIQMatrixBufferVP8"][::core::mem::size_of::<_VAIQMatrixBufferVP8>() - 64usize];
+    ["Alignment of _VAIQMatrixBufferVP8"][::core::mem::align_of::<_VAIQMatrixBufferVP8>() - 4usize];
+    ["Offset of field: _VAIQMatrixBufferVP8::quantization_index"]
+        [::core::mem::offset_of!(_VAIQMatrixBufferVP8, quantization_index) - 0usize];
+    ["Offset of field: _VAIQMatrixBufferVP8::va_reserved"]
+        [::core::mem::offset_of!(_VAIQMatrixBufferVP8, va_reserved) - 48usize];
+};
+#[repr(C)]
+pub struct _VADecPictureParameterBufferVP9 {
+    pub frame_width: u16,
+    pub frame_height: u16,
+    pub reference_frames: [VASurfaceID; 8usize],
+    pub pic_fields: _VADecPictureParameterBufferVP9__bindgen_ty_1,
+    pub filter_level: u8,
+    pub sharpness_level: u8,
+    pub log2_tile_rows: u8,
+    pub log2_tile_columns: u8,
+    pub frame_header_length_in_bytes: u8,
+    pub first_partition_size: u16,
+    pub mb_segment_tree_probs: [u8; 7usize],
+    pub segment_pred_probs: [u8; 3usize],
+    pub profile: u8,
+    pub bit_depth: u8,
+    pub va_reserved: [u32; 8usize],
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union _VADecPictureParameterBufferVP9__bindgen_ty_1 {
+    pub bits: _VADecPictureParameterBufferVP9__bindgen_ty_1__bindgen_ty_1,
+    pub value: u32,
+}
+#[repr(C)]
+#[repr(align(4))]
+#[derive(Debug, Copy, Clone)]
+pub struct _VADecPictureParameterBufferVP9__bindgen_ty_1__bindgen_ty_1 {
+    pub _bitfield_align_1: [u8; 0],
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 4usize]>,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _VADecPictureParameterBufferVP9__bindgen_ty_1__bindgen_ty_1"][::core::mem::size_of::<
+        _VADecPictureParameterBufferVP9__bindgen_ty_1__bindgen_ty_1,
+    >() - 4usize];
+    ["Alignment of _VADecPictureParameterBufferVP9__bindgen_ty_1__bindgen_ty_1"]
+        [::core::mem::align_of::<_VADecPictureParameterBufferVP9__bindgen_ty_1__bindgen_ty_1>()
+            - 4usize];
+};
+impl _VADecPictureParameterBufferVP9__bindgen_ty_1__bindgen_ty_1 {
+    #[inline]
+    pub fn subsampling_x(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(0usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_subsampling_x(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(0usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn subsampling_x_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                0usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_subsampling_x_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                0usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn subsampling_y(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(1usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_subsampling_y(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(1usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn subsampling_y_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                1usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_subsampling_y_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                1usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn frame_type(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(2usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_frame_type(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(2usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn frame_type_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                2usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_frame_type_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                2usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn show_frame(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(3usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_show_frame(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(3usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn show_frame_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                3usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_show_frame_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                3usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn error_resilient_mode(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(4usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_error_resilient_mode(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(4usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn error_resilient_mode_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                4usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_error_resilient_mode_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                4usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn intra_only(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(5usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_intra_only(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(5usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn intra_only_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                5usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_intra_only_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                5usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn allow_high_precision_mv(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(6usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_allow_high_precision_mv(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(6usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn allow_high_precision_mv_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                6usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_allow_high_precision_mv_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                6usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn mcomp_filter_type(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(7usize, 3u8) as u32) }
+    }
+    #[inline]
+    pub fn set_mcomp_filter_type(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(7usize, 3u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn mcomp_filter_type_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                7usize,
+                3u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_mcomp_filter_type_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                7usize,
+                3u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn frame_parallel_decoding_mode(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(10usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_frame_parallel_decoding_mode(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(10usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn frame_parallel_decoding_mode_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                10usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_frame_parallel_decoding_mode_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                10usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn reset_frame_context(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(11usize, 2u8) as u32) }
+    }
+    #[inline]
+    pub fn set_reset_frame_context(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(11usize, 2u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn reset_frame_context_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                11usize,
+                2u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_reset_frame_context_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                11usize,
+                2u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn refresh_frame_context(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(13usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_refresh_frame_context(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(13usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn refresh_frame_context_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                13usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_refresh_frame_context_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                13usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn frame_context_idx(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(14usize, 2u8) as u32) }
+    }
+    #[inline]
+    pub fn set_frame_context_idx(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(14usize, 2u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn frame_context_idx_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                14usize,
+                2u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_frame_context_idx_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                14usize,
+                2u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn segmentation_enabled(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(16usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_segmentation_enabled(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(16usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn segmentation_enabled_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                16usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_segmentation_enabled_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                16usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn segmentation_temporal_update(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(17usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_segmentation_temporal_update(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(17usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn segmentation_temporal_update_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                17usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_segmentation_temporal_update_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                17usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn segmentation_update_map(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(18usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_segmentation_update_map(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(18usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn segmentation_update_map_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                18usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_segmentation_update_map_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                18usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn last_ref_frame(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(19usize, 3u8) as u32) }
+    }
+    #[inline]
+    pub fn set_last_ref_frame(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(19usize, 3u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn last_ref_frame_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                19usize,
+                3u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_last_ref_frame_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                19usize,
+                3u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn last_ref_frame_sign_bias(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(22usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_last_ref_frame_sign_bias(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(22usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn last_ref_frame_sign_bias_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                22usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_last_ref_frame_sign_bias_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                22usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn golden_ref_frame(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(23usize, 3u8) as u32) }
+    }
+    #[inline]
+    pub fn set_golden_ref_frame(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(23usize, 3u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn golden_ref_frame_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                23usize,
+                3u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_golden_ref_frame_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                23usize,
+                3u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn golden_ref_frame_sign_bias(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(26usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_golden_ref_frame_sign_bias(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(26usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn golden_ref_frame_sign_bias_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                26usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_golden_ref_frame_sign_bias_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                26usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn alt_ref_frame(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(27usize, 3u8) as u32) }
+    }
+    #[inline]
+    pub fn set_alt_ref_frame(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(27usize, 3u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn alt_ref_frame_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                27usize,
+                3u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_alt_ref_frame_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                27usize,
+                3u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn alt_ref_frame_sign_bias(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(30usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_alt_ref_frame_sign_bias(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(30usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn alt_ref_frame_sign_bias_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                30usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_alt_ref_frame_sign_bias_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                30usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn lossless_flag(&self) -> u32 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(31usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_lossless_flag(&mut self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            self._bitfield_1.set(31usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn lossless_flag_raw(this: *const Self) -> u32 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                31usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_lossless_flag_raw(this: *mut Self, val: u32) {
+        unsafe {
+            let val: u32 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                31usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn new_bitfield_1(
+        subsampling_x: u32,
+        subsampling_y: u32,
+        frame_type: u32,
+        show_frame: u32,
+        error_resilient_mode: u32,
+        intra_only: u32,
+        allow_high_precision_mv: u32,
+        mcomp_filter_type: u32,
+        frame_parallel_decoding_mode: u32,
+        reset_frame_context: u32,
+        refresh_frame_context: u32,
+        frame_context_idx: u32,
+        segmentation_enabled: u32,
+        segmentation_temporal_update: u32,
+        segmentation_update_map: u32,
+        last_ref_frame: u32,
+        last_ref_frame_sign_bias: u32,
+        golden_ref_frame: u32,
+        golden_ref_frame_sign_bias: u32,
+        alt_ref_frame: u32,
+        alt_ref_frame_sign_bias: u32,
+        lossless_flag: u32,
+    ) -> __BindgenBitfieldUnit<[u8; 4usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
+        __bindgen_bitfield_unit.set(0usize, 1u8, {
+            let subsampling_x: u32 = unsafe { ::core::mem::transmute(subsampling_x) };
+            subsampling_x as u64
+        });
+        __bindgen_bitfield_unit.set(1usize, 1u8, {
+            let subsampling_y: u32 = unsafe { ::core::mem::transmute(subsampling_y) };
+            subsampling_y as u64
+        });
+        __bindgen_bitfield_unit.set(2usize, 1u8, {
+            let frame_type: u32 = unsafe { ::core::mem::transmute(frame_type) };
+            frame_type as u64
+        });
+        __bindgen_bitfield_unit.set(3usize, 1u8, {
+            let show_frame: u32 = unsafe { ::core::mem::transmute(show_frame) };
+            show_frame as u64
+        });
+        __bindgen_bitfield_unit.set(4usize, 1u8, {
+            let error_resilient_mode: u32 = unsafe { ::core::mem::transmute(error_resilient_mode) };
+            error_resilient_mode as u64
+        });
+        __bindgen_bitfield_unit.set(5usize, 1u8, {
+            let intra_only: u32 = unsafe { ::core::mem::transmute(intra_only) };
+            intra_only as u64
+        });
+        __bindgen_bitfield_unit.set(6usize, 1u8, {
+            let allow_high_precision_mv: u32 =
+                unsafe { ::core::mem::transmute(allow_high_precision_mv) };
+            allow_high_precision_mv as u64
+        });
+        __bindgen_bitfield_unit.set(7usize, 3u8, {
+            let mcomp_filter_type: u32 = unsafe { ::core::mem::transmute(mcomp_filter_type) };
+            mcomp_filter_type as u64
+        });
+        __bindgen_bitfield_unit.set(10usize, 1u8, {
+            let frame_parallel_decoding_mode: u32 =
+                unsafe { ::core::mem::transmute(frame_parallel_decoding_mode) };
+            frame_parallel_decoding_mode as u64
+        });
+        __bindgen_bitfield_unit.set(11usize, 2u8, {
+            let reset_frame_context: u32 = unsafe { ::core::mem::transmute(reset_frame_context) };
+            reset_frame_context as u64
+        });
+        __bindgen_bitfield_unit.set(13usize, 1u8, {
+            let refresh_frame_context: u32 =
+                unsafe { ::core::mem::transmute(refresh_frame_context) };
+            refresh_frame_context as u64
+        });
+        __bindgen_bitfield_unit.set(14usize, 2u8, {
+            let frame_context_idx: u32 = unsafe { ::core::mem::transmute(frame_context_idx) };
+            frame_context_idx as u64
+        });
+        __bindgen_bitfield_unit.set(16usize, 1u8, {
+            let segmentation_enabled: u32 = unsafe { ::core::mem::transmute(segmentation_enabled) };
+            segmentation_enabled as u64
+        });
+        __bindgen_bitfield_unit.set(17usize, 1u8, {
+            let segmentation_temporal_update: u32 =
+                unsafe { ::core::mem::transmute(segmentation_temporal_update) };
+            segmentation_temporal_update as u64
+        });
+        __bindgen_bitfield_unit.set(18usize, 1u8, {
+            let segmentation_update_map: u32 =
+                unsafe { ::core::mem::transmute(segmentation_update_map) };
+            segmentation_update_map as u64
+        });
+        __bindgen_bitfield_unit.set(19usize, 3u8, {
+            let last_ref_frame: u32 = unsafe { ::core::mem::transmute(last_ref_frame) };
+            last_ref_frame as u64
+        });
+        __bindgen_bitfield_unit.set(22usize, 1u8, {
+            let last_ref_frame_sign_bias: u32 =
+                unsafe { ::core::mem::transmute(last_ref_frame_sign_bias) };
+            last_ref_frame_sign_bias as u64
+        });
+        __bindgen_bitfield_unit.set(23usize, 3u8, {
+            let golden_ref_frame: u32 = unsafe { ::core::mem::transmute(golden_ref_frame) };
+            golden_ref_frame as u64
+        });
+        __bindgen_bitfield_unit.set(26usize, 1u8, {
+            let golden_ref_frame_sign_bias: u32 =
+                unsafe { ::core::mem::transmute(golden_ref_frame_sign_bias) };
+            golden_ref_frame_sign_bias as u64
+        });
+        __bindgen_bitfield_unit.set(27usize, 3u8, {
+            let alt_ref_frame: u32 = unsafe { ::core::mem::transmute(alt_ref_frame) };
+            alt_ref_frame as u64
+        });
+        __bindgen_bitfield_unit.set(30usize, 1u8, {
+            let alt_ref_frame_sign_bias: u32 =
+                unsafe { ::core::mem::transmute(alt_ref_frame_sign_bias) };
+            alt_ref_frame_sign_bias as u64
+        });
+        __bindgen_bitfield_unit.set(31usize, 1u8, {
+            let lossless_flag: u32 = unsafe { ::core::mem::transmute(lossless_flag) };
+            lossless_flag as u64
+        });
+        __bindgen_bitfield_unit
+    }
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _VADecPictureParameterBufferVP9__bindgen_ty_1"]
+        [::core::mem::size_of::<_VADecPictureParameterBufferVP9__bindgen_ty_1>() - 4usize];
+    ["Alignment of _VADecPictureParameterBufferVP9__bindgen_ty_1"]
+        [::core::mem::align_of::<_VADecPictureParameterBufferVP9__bindgen_ty_1>() - 4usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9__bindgen_ty_1::bits"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9__bindgen_ty_1, bits) - 0usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9__bindgen_ty_1::value"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9__bindgen_ty_1, value) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _VADecPictureParameterBufferVP9"]
+        [::core::mem::size_of::<_VADecPictureParameterBufferVP9>() - 92usize];
+    ["Alignment of _VADecPictureParameterBufferVP9"]
+        [::core::mem::align_of::<_VADecPictureParameterBufferVP9>() - 4usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9::frame_width"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9, frame_width) - 0usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9::frame_height"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9, frame_height) - 2usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9::reference_frames"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9, reference_frames) - 4usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9::pic_fields"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9, pic_fields) - 36usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9::filter_level"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9, filter_level) - 40usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9::sharpness_level"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9, sharpness_level) - 41usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9::log2_tile_rows"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9, log2_tile_rows) - 42usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9::log2_tile_columns"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9, log2_tile_columns) - 43usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9::frame_header_length_in_bytes"][::core::mem::offset_of!(
+        _VADecPictureParameterBufferVP9,
+        frame_header_length_in_bytes
+    ) - 44usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9::first_partition_size"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9, first_partition_size) - 46usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9::mb_segment_tree_probs"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9, mb_segment_tree_probs) - 48usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9::segment_pred_probs"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9, segment_pred_probs) - 55usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9::profile"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9, profile) - 58usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9::bit_depth"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9, bit_depth) - 59usize];
+    ["Offset of field: _VADecPictureParameterBufferVP9::va_reserved"]
+        [::core::mem::offset_of!(_VADecPictureParameterBufferVP9, va_reserved) - 60usize];
+};
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct _VASegmentParameterVP9 {
+    pub segment_flags: _VASegmentParameterVP9__bindgen_ty_1,
+    pub filter_level: [[u8; 2usize]; 4usize],
+    pub luma_ac_quant_scale: i16,
+    pub luma_dc_quant_scale: i16,
+    pub chroma_ac_quant_scale: i16,
+    pub chroma_dc_quant_scale: i16,
+    pub va_reserved: [u32; 4usize],
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union _VASegmentParameterVP9__bindgen_ty_1 {
+    pub fields: _VASegmentParameterVP9__bindgen_ty_1__bindgen_ty_1,
+    pub value: u16,
+}
+#[repr(C)]
+#[repr(align(2))]
+#[derive(Debug, Copy, Clone)]
+pub struct _VASegmentParameterVP9__bindgen_ty_1__bindgen_ty_1 {
+    pub _bitfield_align_1: [u8; 0],
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 1usize]>,
+    pub __bindgen_padding_0: u8,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _VASegmentParameterVP9__bindgen_ty_1__bindgen_ty_1"]
+        [::core::mem::size_of::<_VASegmentParameterVP9__bindgen_ty_1__bindgen_ty_1>() - 2usize];
+    ["Alignment of _VASegmentParameterVP9__bindgen_ty_1__bindgen_ty_1"]
+        [::core::mem::align_of::<_VASegmentParameterVP9__bindgen_ty_1__bindgen_ty_1>() - 2usize];
+};
+impl _VASegmentParameterVP9__bindgen_ty_1__bindgen_ty_1 {
+    #[inline]
+    pub fn segment_reference_enabled(&self) -> u16 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(0usize, 1u8) as u16) }
+    }
+    #[inline]
+    pub fn set_segment_reference_enabled(&mut self, val: u16) {
+        unsafe {
+            let val: u16 = ::core::mem::transmute(val);
+            self._bitfield_1.set(0usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn segment_reference_enabled_raw(this: *const Self) -> u16 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 1usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                0usize,
+                1u8,
+            ) as u16)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_segment_reference_enabled_raw(this: *mut Self, val: u16) {
+        unsafe {
+            let val: u16 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 1usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                0usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn segment_reference(&self) -> u16 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(1usize, 2u8) as u16) }
+    }
+    #[inline]
+    pub fn set_segment_reference(&mut self, val: u16) {
+        unsafe {
+            let val: u16 = ::core::mem::transmute(val);
+            self._bitfield_1.set(1usize, 2u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn segment_reference_raw(this: *const Self) -> u16 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 1usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                1usize,
+                2u8,
+            ) as u16)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_segment_reference_raw(this: *mut Self, val: u16) {
+        unsafe {
+            let val: u16 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 1usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                1usize,
+                2u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn segment_reference_skipped(&self) -> u16 {
+        unsafe { ::core::mem::transmute(self._bitfield_1.get(3usize, 1u8) as u16) }
+    }
+    #[inline]
+    pub fn set_segment_reference_skipped(&mut self, val: u16) {
+        unsafe {
+            let val: u16 = ::core::mem::transmute(val);
+            self._bitfield_1.set(3usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn segment_reference_skipped_raw(this: *const Self) -> u16 {
+        unsafe {
+            ::core::mem::transmute(<__BindgenBitfieldUnit<[u8; 1usize]>>::raw_get(
+                ::core::ptr::addr_of!((*this)._bitfield_1),
+                3usize,
+                1u8,
+            ) as u16)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_segment_reference_skipped_raw(this: *mut Self, val: u16) {
+        unsafe {
+            let val: u16 = ::core::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 1usize]>>::raw_set(
+                ::core::ptr::addr_of_mut!((*this)._bitfield_1),
+                3usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn new_bitfield_1(
+        segment_reference_enabled: u16,
+        segment_reference: u16,
+        segment_reference_skipped: u16,
+    ) -> __BindgenBitfieldUnit<[u8; 1usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 1usize]> = Default::default();
+        __bindgen_bitfield_unit.set(0usize, 1u8, {
+            let segment_reference_enabled: u16 =
+                unsafe { ::core::mem::transmute(segment_reference_enabled) };
+            segment_reference_enabled as u64
+        });
+        __bindgen_bitfield_unit.set(1usize, 2u8, {
+            let segment_reference: u16 = unsafe { ::core::mem::transmute(segment_reference) };
+            segment_reference as u64
+        });
+        __bindgen_bitfield_unit.set(3usize, 1u8, {
+            let segment_reference_skipped: u16 =
+                unsafe { ::core::mem::transmute(segment_reference_skipped) };
+            segment_reference_skipped as u64
+        });
+        __bindgen_bitfield_unit
+    }
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _VASegmentParameterVP9__bindgen_ty_1"]
+        [::core::mem::size_of::<_VASegmentParameterVP9__bindgen_ty_1>() - 2usize];
+    ["Alignment of _VASegmentParameterVP9__bindgen_ty_1"]
+        [::core::mem::align_of::<_VASegmentParameterVP9__bindgen_ty_1>() - 2usize];
+    ["Offset of field: _VASegmentParameterVP9__bindgen_ty_1::fields"]
+        [::core::mem::offset_of!(_VASegmentParameterVP9__bindgen_ty_1, fields) - 0usize];
+    ["Offset of field: _VASegmentParameterVP9__bindgen_ty_1::value"]
+        [::core::mem::offset_of!(_VASegmentParameterVP9__bindgen_ty_1, value) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _VASegmentParameterVP9"][::core::mem::size_of::<_VASegmentParameterVP9>() - 36usize];
+    ["Alignment of _VASegmentParameterVP9"]
+        [::core::mem::align_of::<_VASegmentParameterVP9>() - 4usize];
+    ["Offset of field: _VASegmentParameterVP9::segment_flags"]
+        [::core::mem::offset_of!(_VASegmentParameterVP9, segment_flags) - 0usize];
+    ["Offset of field: _VASegmentParameterVP9::filter_level"]
+        [::core::mem::offset_of!(_VASegmentParameterVP9, filter_level) - 2usize];
+    ["Offset of field: _VASegmentParameterVP9::luma_ac_quant_scale"]
+        [::core::mem::offset_of!(_VASegmentParameterVP9, luma_ac_quant_scale) - 10usize];
+    ["Offset of field: _VASegmentParameterVP9::luma_dc_quant_scale"]
+        [::core::mem::offset_of!(_VASegmentParameterVP9, luma_dc_quant_scale) - 12usize];
+    ["Offset of field: _VASegmentParameterVP9::chroma_ac_quant_scale"]
+        [::core::mem::offset_of!(_VASegmentParameterVP9, chroma_ac_quant_scale) - 14usize];
+    ["Offset of field: _VASegmentParameterVP9::chroma_dc_quant_scale"]
+        [::core::mem::offset_of!(_VASegmentParameterVP9, chroma_dc_quant_scale) - 16usize];
+    ["Offset of field: _VASegmentParameterVP9::va_reserved"]
+        [::core::mem::offset_of!(_VASegmentParameterVP9, va_reserved) - 20usize];
+};
+#[repr(C)]
+pub struct _VASliceParameterBufferVP9 {
+    pub slice_data_size: u32,
+    pub slice_data_offset: u32,
+    pub slice_data_flag: u32,
+    pub seg_param: [VASegmentParameterVP9; 8usize],
+    pub va_reserved: [u32; 4usize],
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _VASliceParameterBufferVP9"]
+        [::core::mem::size_of::<_VASliceParameterBufferVP9>() - 316usize];
+    ["Alignment of _VASliceParameterBufferVP9"]
+        [::core::mem::align_of::<_VASliceParameterBufferVP9>() - 4usize];
+    ["Offset of field: _VASliceParameterBufferVP9::slice_data_size"]
+        [::core::mem::offset_of!(_VASliceParameterBufferVP9, slice_data_size) - 0usize];
+    ["Offset of field: _VASliceParameterBufferVP9::slice_data_offset"]
+        [::core::mem::offset_of!(_VASliceParameterBufferVP9, slice_data_offset) - 4usize];
+    ["Offset of field: _VASliceParameterBufferVP9::slice_data_flag"]
+        [::core::mem::offset_of!(_VASliceParameterBufferVP9, slice_data_flag) - 8usize];
+    ["Offset of field: _VASliceParameterBufferVP9::seg_param"]
+        [::core::mem::offset_of!(_VASliceParameterBufferVP9, seg_param) - 12usize];
+    ["Offset of field: _VASliceParameterBufferVP9::va_reserved"]
+        [::core::mem::offset_of!(_VASliceParameterBufferVP9, va_reserved) - 300usize];
+};
+pub type VABoolCoderContextVPX = _VABoolCoderContextVPX;
+pub type VAPictureParameterBufferVP8 = _VAPictureParameterBufferVP8;
+pub type VASliceParameterBufferVP8 = _VASliceParameterBufferVP8;
+pub type VAProbabilityDataBufferVP8 = _VAProbabilityDataBufferVP8;
+pub type VAIQMatrixBufferVP8 = _VAIQMatrixBufferVP8;
+pub type VADecPictureParameterBufferVP9 = _VADecPictureParameterBufferVP9;
+pub type VASegmentParameterVP9 = _VASegmentParameterVP9;
+pub type VASliceParameterBufferVP9 = _VASliceParameterBufferVP9;
+
 use core::ffi::{c_char, c_int, c_uint, c_void};
 
 /// libva's entry points, from the libraries found at runtime.
@@ -1689,6 +3550,7 @@ pub struct Va {
     pub vaDestroyImage: unsafe extern "C" fn(VADisplay, VAImageID) -> VAStatus,
     pub vaMapBuffer: unsafe extern "C" fn(VADisplay, VABufferID, *mut *mut c_void) -> VAStatus,
     pub vaUnmapBuffer: unsafe extern "C" fn(VADisplay, VABufferID) -> VAStatus,
+    pub vaQuerySurfaceAttributes: unsafe extern "C" fn(VADisplay, VAConfigID, *mut VASurfaceAttrib, *mut c_uint) -> VAStatus,
 }
 
 impl Va {
@@ -1735,6 +3597,7 @@ impl Va {
                 vaDestroyImage: sym!(va, "vaDestroyImage"),
                 vaMapBuffer: sym!(va, "vaMapBuffer"),
                 vaUnmapBuffer: sym!(va, "vaUnmapBuffer"),
+                vaQuerySurfaceAttributes: sym!(va, "vaQuerySurfaceAttributes"),
                 _va: va,
                 _drm: drm,
             })
