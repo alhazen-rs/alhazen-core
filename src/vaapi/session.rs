@@ -26,6 +26,7 @@ struct Session {
     context: VAContextID,
     pool: Pool,
     key: Key,
+    limits: Limits,
 }
 
 pub struct Gpu {
@@ -117,8 +118,19 @@ impl Gpu {
             }
             return Err(e);
         }
-        self.session = Some(Session { config, context, pool: Pool { surfaces, size, ten_bit: ten_bit(profile) }, key });
+        self.session = Some(Session { config, context, pool: Pool { surfaces, size, ten_bit: ten_bit(profile) }, key, limits });
         Ok(true)
+    }
+
+    /// Whether the session for `profile` takes a picture of `w`x`h` as it is: no larger than its
+    /// surfaces and within the driver's limits. (VP9 changes size between keyframes; Mesa's
+    /// decoder follows each picture's size within one context, and only there keeps the
+    /// references and probabilities it holds for the stream.)
+    pub fn takes(&self, profile: VAProfile, w: u32, h: u32) -> bool {
+        self.session.as_ref().is_some_and(|s| {
+            let (pw, ph) = s.pool.size;
+            s.key.0 == profile && w <= pw && h <= ph && w >= s.limits.min.0 && h >= s.limits.min.1 && w <= s.limits.max.0 && h <= s.limits.max.1
+        })
     }
 
     /// The smallest and largest pictures a config takes, as far as the driver says (Mesa gives no
@@ -275,6 +287,7 @@ impl Gpu {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Limits {
     min: (u32, u32),
     max: (u32, u32),

@@ -18,7 +18,7 @@ impl VaapiVideoDecoder {
         let inner: Box<dyn VideoDecoder> = match stream.codec {
             Codec::H264 => Box::new(H264Decoder::new(stream)?),
             Codec::Vp8 => Box::new(Vp8Decoder::new()?),
-            Codec::Vp9 => Box::new(Vp9Decoder::new(prefs.ten_bit)?),
+            Codec::Vp9 => Box::new(Vp9Decoder::new(prefs.ten_bit, (stream.width, stream.height))?),
             _ => return Err(Error::Unsupported("VA-API decodes H.264, VP8 and VP9, so far")),
         };
         Ok(VaapiVideoDecoder { inner })

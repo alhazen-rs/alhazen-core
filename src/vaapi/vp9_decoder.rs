@@ -27,18 +27,20 @@ pub struct Vp9Decoder {
     frames: VecDeque<DecodedFrame>,
     /// 10-bit pictures as 16-bit samples (`OutputPrefs::ten_bit`), else 8-bit.
     ten_bit_out: bool,
+    /// The container's picture size (0x0 when it gives none): the largest the stream gets.
+    stream_size: (u32, u32),
 }
 
 // SAFETY: the display and every id belong to this decoder alone, used from one thread at a time.
 unsafe impl Send for Vp9Decoder {}
 
 impl Vp9Decoder {
-    pub fn new(ten_bit_out: bool) -> Result<Self> {
+    pub fn new(ten_bit_out: bool, stream_size: (u32, u32)) -> Result<Self> {
         let gpu = Gpu::open()?;
         if !gpu.display.decode_profiles().contains(&VAProfileVP9Profile0) {
             return Err(Error::Unsupported("VP9 on this GPU"));
         }
-        Ok(Vp9Decoder { gpu, state: State::default(), slots: [None; 8], frames: VecDeque::new(), ten_bit_out })
+        Ok(Vp9Decoder { gpu, state: State::default(), slots: [None; 8], frames: VecDeque::new(), ten_bit_out, stream_size })
     }
 
     fn frame(&mut self, data: &[u8], pts: Duration) -> Result<()> {
@@ -76,11 +78,26 @@ impl Vp9Decoder {
                 return Err(Error::Decode("VP9: no reference of a usable size".into()));
             }
         }
-        // Eight slots, the picture being decoded, and one spare. A new size gets new surfaces;
-        // the slots' old ones stay until nothing refers to them.
-        let slots = &self.slots;
-        if self.gpu.session_keeping((profile, size.0, size.1, 10), |s| slots.iter().flatten().any(|p| p.surface == s))? {
-            log::debug!("VA-API VP9: surfaces for {}x{}", size.0, size.1);
+        // One context for the stream: Mesa keeps the references and probabilities inside it and
+        // follows each picture's size, so a size change between keyframes must stay in it. A
+        // keyframe that doesn't fit starts a new one, as large as the container says the stream
+        // gets (SVC streams start small). An inter picture that doesn't fit can't be decoded
+        // here: the next backend takes over from the last keyframe.
+        if !self.gpu.takes(profile, size.0, size.1) {
+            if !h.key {
+                return Err(Error::Unsupported("a picture size the GPU doesn't decode"));
+            }
+            // Eight slots, the picture being decoded, and one spare.
+            let big = (size.0.max(self.stream_size.0), size.1.max(self.stream_size.1));
+            let slots = &self.slots;
+            let held = |s| slots.iter().flatten().any(|p: &Picture| p.surface == s);
+            if big == size || self.gpu.session_keeping((profile, big.0, big.1, 10), held).is_err() {
+                self.gpu.session_keeping((profile, size.0, size.1, 10), held)?;
+            }
+            if !self.gpu.takes(profile, size.0, size.1) {
+                return Err(Error::Unsupported("a picture size the GPU doesn't decode"));
+            }
+            log::debug!("VA-API VP9: surfaces for {}x{} (picture {}x{})", big.0, big.1, size.0, size.1);
         }
         let slots = &self.slots;
         let surface = self.gpu.free_surface(|s| slots.iter().flatten().any(|p| p.surface == s)).ok_or_else(|| Error::Decode("VA-API: out of surfaces".into()))?;

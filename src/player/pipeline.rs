@@ -396,9 +396,10 @@ impl DecodeLoop {
     fn on_decode_error(&mut self, shared: &Shared, e: Error) -> bool {
         self.errors += 1;
         log::warn!("video decode error ({}/{MAX_DECODE_ERRORS}): {e}", self.errors);
-        // A decoder that fails before its first frame (e.g. a GPU given a profile it lacks) or
+        // A decoder that fails before its first frame (e.g. a GPU given a profile it lacks), meets
+        // something it can't decode at all (a VP9 picture growing past what the GPU takes), or
         // keeps failing hands the stream to the next backend that supports it.
-        if (!self.decoded_any || self.errors >= MAX_DECODE_ERRORS)
+        if (!self.decoded_any || self.errors >= MAX_DECODE_ERRORS || matches!(e, Error::Unsupported(_)))
             && self.switch_backend(shared, &format!("can't decode this video ({e})"))
         {
             self.errors = 0;
