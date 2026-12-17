@@ -158,13 +158,18 @@ Parse a UTF-8 sidecar once, then query it at the player's media position on each
 ```rust
 use alhazen_core::subtitle::SubtitleTrack;
 
-let track = SubtitleTrack::from_srt(&std::fs::read_to_string("movie.srt")?)?;
+let track = SubtitleTrack::from_srt(&std::fs::read_to_string("movie.srt")?);
+// Broken cues are left out; the rest plays. `track.skipped()` lists them (line and reason).
 
 // In the render loop, draw every active cue, including overlapping dialogue.
 for cue in track.active_at(player.position()) {
     // Draw cue.text as text. It may contain markup from the file.
 }
 ```
+
+The file must be UTF-8: `read_to_string` fails on anything else. Many subtitles, Arabic ones
+especially, are still in an older encoding such as Windows-1256, so convert those to UTF-8 first
+(for example with the `encoding_rs` crate) before handing the text to `from_srt`.
 
 Replace the displayed subtitles with the query result, clearing them when it is empty.
 Seeking and speed changes need no separate subtitle clock. The application chooses

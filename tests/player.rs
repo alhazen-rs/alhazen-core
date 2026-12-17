@@ -94,7 +94,7 @@ fn sidecar_subtitles_follow_the_player_position() {
 
     let track = SubtitleTrack::from_srt(
         "00:00:00,000 --> 00:00:00,500\nfirst\n\n00:00:01,000 --> 00:00:02,000\nsecond",
-    ).unwrap();
+    );
     let (player, clock) = open("av1.webm");
     wait_for("first frame", || player.current_frame());
     let text = || track.active_at(player.position()).next().map(|cue| cue.text.as_str());

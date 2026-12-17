@@ -5,10 +5,10 @@
 //! use alhazen_core::subtitle::SubtitleTrack;
 //! use std::time::Duration;
 //!
-//! let track = SubtitleTrack::from_srt("1\n00:00:01,000 --> 00:00:03,000\nHello!\n")?;
+//! let track = SubtitleTrack::from_srt("1\n00:00:01,000 --> 00:00:03,000\nHello!\n");
 //! let mut active = track.active_at(Duration::from_secs(2));
 //! assert_eq!(active.next().unwrap().text, "Hello!");
-//! # Ok::<(), alhazen_core::subtitle::SrtError>(())
+//! assert!(track.skipped().is_empty());
 //! ```
 
 use std::time::Duration;
@@ -22,8 +22,8 @@ pub struct SubtitleCue {
     pub text: String,
 }
 
-/// A malformed SubRip cue. Line numbers start at one.
-#[derive(Debug, thiserror::Error)]
+/// A malformed SubRip cue, left out of the track. Line numbers start at one.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("invalid SRT at line {line}: {reason}")]
 pub struct SrtError {
     pub line: usize,
@@ -37,27 +37,33 @@ pub struct SubtitleTrack {
     // The latest end time up to and including each cue. End times themselves
     // need not be sorted: a short cue can sit inside a much longer one.
     latest_end: Vec<Duration>,
+    skipped: Vec<SrtError>,
 }
 
 impl SubtitleTrack {
     /// Parse UTF-8 SubRip text, accepting an optional BOM and optional cue numbers.
     /// Blocks are separated by blank lines. An empty file yields an empty track.
-    /// Returns the first error on malformed timing, a nonpositive interval or missing text.
-    pub fn from_srt(input: &str) -> Result<Self, SrtError> {
+    ///
+    /// Real-world files often have a few broken cues, so a malformed block (bad timing, a
+    /// nonpositive interval, no text) is left out and listed in [`Self::skipped`]; the rest of
+    /// the file still plays. Timing lines may carry position data after the end time
+    /// (`X1:100 X2:600 ...`), and timestamps may have one-digit fields (`0:0:1,5`).
+    pub fn from_srt(input: &str) -> Self {
         let mut lines = input.strip_prefix('\u{feff}').unwrap_or(input).lines().enumerate();
         let mut cues = Vec::new();
+        let mut skipped = Vec::new();
         while let Some((mut i, mut timing)) = lines.find(|(_, line)| !line.trim().is_empty()) {
             if timing.trim().bytes().all(|b| b.is_ascii_digit()) {
-                (i, timing) =
-                    lines.next().ok_or(SrtError { line: i + 1, reason: "missing timing after cue number" })?;
+                match lines.next() {
+                    Some((j, line)) if !line.trim().is_empty() => (i, timing) = (j, line),
+                    _ => {
+                        skipped.push(SrtError { line: i + 1, reason: "missing timing after cue number" });
+                        continue;
+                    }
+                }
             }
-            let error = |reason| SrtError { line: i + 1, reason };
-            let (start, end) = timing.split_once("-->").ok_or_else(|| error("expected a timing line"))?;
-            let start = timestamp(start.trim()).ok_or_else(|| error("invalid start time"))?;
-            let end = timestamp(end.trim()).ok_or_else(|| error("invalid end time"))?;
-            if end <= start {
-                return Err(error("end must be after start"));
-            }
+            // The block's text runs to the next blank line, read even when the timing is bad
+            // so the next block starts in the right place.
             let mut text = String::new();
             for (_, line) in lines.by_ref() {
                 if line.trim().is_empty() {
@@ -68,10 +74,10 @@ impl SubtitleTrack {
                 }
                 text.push_str(line);
             }
-            if text.is_empty() {
-                return Err(error("missing subtitle text"));
+            match cue(timing, text) {
+                Ok(cue) => cues.push(cue),
+                Err(reason) => skipped.push(SrtError { line: i + 1, reason }),
             }
-            cues.push(SubtitleCue { start, end, text });
         }
 
         cues.sort_by_key(|cue| cue.start);
@@ -83,12 +89,17 @@ impl SubtitleTrack {
                 latest
             })
             .collect();
-        Ok(Self { cues, latest_end })
+        Self { cues, latest_end, skipped }
     }
 
     /// All cues in start order, preserving file order for ties.
     pub fn cues(&self) -> &[SubtitleCue] {
         &self.cues
+    }
+
+    /// The malformed blocks left out of the track, in file order.
+    pub fn skipped(&self) -> &[SrtError] {
+        &self.skipped
     }
 
     /// All cues visible at this media position, in the same order as [`Self::cues`].
@@ -99,17 +110,28 @@ impl SubtitleTrack {
     }
 }
 
-// HH:MM:SS,mmm. Also accept a period as the decimal separator.
+fn cue(timing: &str, text: String) -> Result<SubtitleCue, &'static str> {
+    let (start, end) = timing.split_once("-->").ok_or("expected a timing line")?;
+    let start = timestamp(start.trim()).ok_or("invalid start time")?;
+    // Anything after the end time (position data) is ignored.
+    let end = timestamp(end.split_whitespace().next().unwrap_or("")).ok_or("invalid end time")?;
+    if end <= start {
+        return Err("end must be after start");
+    }
+    if text.is_empty() {
+        return Err("missing subtitle text");
+    }
+    Ok(SubtitleCue { start, end, text })
+}
+
+// H:M:S,fraction, each of hours, minutes and seconds one digit or more (minutes and seconds at
+// most two), the fraction one to three digits of a second. A period is accepted for the comma.
 fn timestamp(s: &str) -> Option<Duration> {
     let (hours, rest) = s.split_once(':')?;
     let (minutes, rest) = rest.split_once(':')?;
-    let (seconds, millis) = rest.split_once([',', '.'])?;
-    if hours.len() < 2
-        || minutes.len() != 2
-        || seconds.len() != 2
-        || millis.len() != 3
-        || ![hours, minutes, seconds, millis].iter().all(|s| s.bytes().all(|b| b.is_ascii_digit()))
-    {
+    let (seconds, fraction) = rest.split_once([',', '.'])?;
+    let digits = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(hours, 20) || !digits(minutes, 2) || !digits(seconds, 2) || !digits(fraction, 3) {
         return None;
     }
     let minutes: u64 = minutes.parse().ok()?;
@@ -118,7 +140,9 @@ fn timestamp(s: &str) -> Option<Duration> {
         return None;
     }
     let whole = hours.parse::<u64>().ok()?.checked_mul(3600)?.checked_add(minutes * 60 + seconds)?;
-    Some(Duration::new(whole, millis.parse::<u32>().ok()? * 1_000_000))
+    // ",5" is half a second: the fraction's digits are its leading digits.
+    let millis = fraction.parse::<u32>().ok()? * 10u32.pow(3 - fraction.len() as u32);
+    Some(Duration::new(whole, millis * 1_000_000))
 }
 
 #[cfg(test)]
@@ -134,9 +158,9 @@ mod tests {
         let track = SubtitleTrack::from_srt(
             "\u{feff}12\r\n00:00:00,123 --> 00:00:01,234\r\n你好\r\n<i>Hello</i>\r\n \r\n\
              100:02:03.004 --> 100:02:04.000\n最後",
-        )
-        .unwrap();
+        );
         assert_eq!(track.cues().len(), 2);
+        assert!(track.skipped().is_empty());
         assert_eq!(at(&track, 123), ["你好\n<i>Hello</i>"]);
         assert_eq!(at(&track, 360_123_004), ["最後"]);
     }
@@ -147,8 +171,7 @@ mod tests {
             "00:00:00,100 --> 00:00:00,200\none\n\n\
              00:00:00,200 --> 00:00:00,300\ntwo\n\n\
              00:00:00,400 --> 00:00:00,500\nthree",
-        )
-        .unwrap();
+        );
         for (time, expected) in [
             (99, None),
             (100, Some("one")),
@@ -160,7 +183,8 @@ mod tests {
         ] {
             assert_eq!(at(&track, time), expected.into_iter().collect::<Vec<_>>());
         }
-        assert!(at(&SubtitleTrack::from_srt("\n \n").unwrap(), 0).is_empty());
+        let empty = SubtitleTrack::from_srt("\n \n");
+        assert!(at(&empty, 0).is_empty() && empty.skipped().is_empty());
     }
 
     #[test]
@@ -169,8 +193,7 @@ mod tests {
             "00:00:02,000 --> 00:00:04,000\nB\n\n\
              00:00:01,000 --> 00:00:08,000\nA\n\n\
              00:00:02,000 --> 00:00:03,000\nC",
-        )
-        .unwrap();
+        );
         assert_eq!(at(&track, 2000), ["A", "B", "C"]);
         assert_eq!(at(&track, 3000), ["A", "B"]);
         assert_eq!(at(&track, 5000), ["A"]);
@@ -178,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_blocks_report_the_timing_line() {
+    fn malformed_blocks_are_skipped_and_reported_at_the_timing_line() {
         for block in [
             "2",
             "bad timing\ntext",
@@ -187,11 +210,27 @@ mod tests {
             "00:00:01,000 --> 00:00:01,000\ntext",
             "00:60:00,000 --> 01:00:01,000\ntext",
             "00:00:00,000 --> 00:00:60,000\ntext",
-            "00:00:00,000 --> 00:00:01,12\ntext",
+            "00:00:00,000 --> 00:00:01,1234\ntext",
             "00:00:00,000 --> 18446744073709551615:00:00,000\ntext",
         ] {
-            let input = format!("00:00:00,000 --> 00:00:01,000\nok\n\n{block}");
-            assert_eq!(SubtitleTrack::from_srt(&input).unwrap_err().line, 4, "{block}");
+            let input = format!("00:00:00,000 --> 00:00:01,000\nok\n\n{block}\n\n00:00:05,000 --> 00:00:06,000\nlater");
+            let track = SubtitleTrack::from_srt(&input);
+            assert_eq!(track.skipped().iter().map(|e| e.line).collect::<Vec<_>>(), [4], "{block}");
+            // The cues around the broken one still play.
+            assert_eq!(at(&track, 500), ["ok"], "{block}");
+            assert_eq!(at(&track, 5500), ["later"], "{block}");
         }
+    }
+
+    #[test]
+    fn position_data_and_short_fields_are_accepted() {
+        let track = SubtitleTrack::from_srt(
+            "00:00:01,000 --> 00:00:02,000 X1:100 X2:600 Y1:50 Y2:80\npositioned\n\n\
+             0:0:3,5 --> 0:0:4,25\nshort",
+        );
+        assert!(track.skipped().is_empty());
+        assert_eq!(at(&track, 1500), ["positioned"]);
+        assert_eq!(track.cues()[1].start, Duration::from_millis(3500));
+        assert_eq!(track.cues()[1].end, Duration::from_millis(4250));
     }
 }
