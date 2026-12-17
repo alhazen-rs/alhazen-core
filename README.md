@@ -61,6 +61,7 @@ if let Some(frame) = player.current_frame() { /* draw it */ }
 
 - [Getting started](#getting-started)
 - [Integrating with a UI toolkit](#integrating-with-a-ui-toolkit)
+- [External SRT subtitles](#external-srt-subtitles)
 - [Supported formats](#supported-formats)
 - [How decoding is chosen](#how-decoding-is-chosen)
 - [Cargo features](#cargo-features)
@@ -149,6 +150,30 @@ preferred first; `Bgra` is always the fallback:
 
 [alhazen-gpui](https://github.com/alhazen-rs/alhazen-gpui) is a complete example: about 450
 lines for the player entity and the element.
+
+## External SRT subtitles
+
+Parse a UTF-8 sidecar once, then query it at the player's media position on each redraw:
+
+```rust
+use alhazen_core::subtitle::SubtitleTrack;
+
+let track = SubtitleTrack::from_srt(&std::fs::read_to_string("movie.srt")?);
+// Broken cues are left out; the rest plays. `track.skipped()` lists them (line and reason).
+
+// In the render loop, draw every active cue, including overlapping dialogue.
+for cue in track.active_at(player.position()) {
+    // Draw cue.text as text. It may contain markup from the file.
+}
+```
+
+The file must be UTF-8: `read_to_string` fails on anything else. Many subtitles, Arabic ones
+especially, are still in an older encoding such as Windows-1256, so convert those to UTF-8 first
+(for example with the `encoding_rs` crate) before handing the text to `from_srt`.
+
+Replace the displayed subtitles with the query result, clearing them when it is empty.
+Seeking and speed changes need no separate subtitle clock. The application chooses
+the file and renders the text. Embedded tracks and HLS WebVTT are not yet supported.
 
 ## Supported formats
 

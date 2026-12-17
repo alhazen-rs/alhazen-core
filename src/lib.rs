@@ -22,6 +22,7 @@ pub mod vaapi;
 pub mod output;
 pub mod scale;
 pub mod source;
+pub mod subtitle;
 
 pub use demux::{Metadata, Picture};
 pub use error::{Error, Result};
