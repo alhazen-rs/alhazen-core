@@ -122,6 +122,13 @@ impl Gpu {
         Ok(true)
     }
 
+    /// Ends the session; its surfaces stay valid while pictures need them (until `release`).
+    pub fn retire(&mut self) {
+        if let Some(old) = self.end_session() {
+            self.retired.push(old);
+        }
+    }
+
     /// The size of the session's surfaces.
     pub fn surface_size(&self) -> Option<(u32, u32)> {
         self.session.as_ref().map(|s| s.pool.size)

@@ -29,6 +29,8 @@ pub struct Vp9Decoder {
     ten_bit_out: bool,
     /// The container's picture size (0x0 when it gives none): the largest the stream gets.
     stream_size: (u32, u32),
+    /// The last decoded picture's size.
+    last_size: Option<(u32, u32)>,
 }
 
 // SAFETY: the display and every id belong to this decoder alone, used from one thread at a time.
@@ -40,7 +42,7 @@ impl Vp9Decoder {
         if !gpu.display.decode_profiles().contains(&VAProfileVP9Profile0) {
             return Err(Error::Unsupported("VP9 on this GPU"));
         }
-        Ok(Vp9Decoder { gpu, state: State::default(), slots: [None; 8], frames: VecDeque::new(), ten_bit_out, stream_size })
+        Ok(Vp9Decoder { gpu, state: State::default(), slots: [None; 8], frames: VecDeque::new(), ten_bit_out, stream_size, last_size: None })
     }
 
     fn frame(&mut self, data: &[u8], pts: Duration) -> Result<()> {
@@ -83,10 +85,17 @@ impl Vp9Decoder {
         // keyframe that doesn't fit starts a new one, as large as the container says the stream
         // gets (SVC streams start small). An inter picture that doesn't fit can't be decoded
         // here: the next backend takes over from the last keyframe.
-        if !self.gpu.takes(profile, size.0, size.1) {
+        // A keyframe of a new size gets a context of its own, as every size change did before:
+        // nothing is carried over a keyframe, and NVIDIA's driver gets such a keyframe wrong in
+        // the old context.
+        let new_keyframe_size = h.key && self.last_size != Some(size);
+        if new_keyframe_size || !self.gpu.takes(profile, size.0, size.1) {
             // Intra-only pictures can start a stream too (they reference nothing).
-            if !h.intra() {
+            if !(h.key || (h.intra_only && self.gpu.surface_size().is_none())) {
                 return Err(Error::Unsupported("a picture size the GPU doesn't decode"));
+            }
+            if new_keyframe_size {
+                self.gpu.retire();
             }
             // Eight slots, the picture being decoded, and one spare. At least 1080p, as containers
             // often give only the first picture's size (an SVC stream's smallest layer); smaller
@@ -125,6 +134,7 @@ impl Vp9Decoder {
             _ => ColorMatrix::guess_for_height(h.height),
         };
         let picture = Picture { surface, size, ten_bit, color: ColorInfo::sdr(matrix, c.full_range) };
+        self.last_size = Some(size);
         // Copied out before the slots change: nothing has reused the surface yet.
         if h.show {
             self.show(&picture, pts)?;
