@@ -36,10 +36,11 @@ if let Some(frame) = player.current_frame() { /* draw it */ }
 - **Apple's decoders on macOS:** H.264 and HEVC (8- and 10-bit) on the GPU through
   VideoToolbox, plus AV1, VP9 and ProRes on Macs with hardware for them; ALAC, AC-3, E-AC-3 and
   xHE-AAC through AudioToolbox. Nothing to install (Apple Silicon, macOS 12 or later).
-- **AMD and Intel GPUs on Linux:** H.264 (8-bit 4:2:0, progressive and MBAFF) decodes on the
-  GPU through VA-API, libva loaded at runtime. VA-API leaves the stream's headers, picture
-  order and references to the application; ours are checked picture by picture against a
-  software decoder. HEVC, VP9 and AV1 next.
+- **AMD and Intel GPUs on Linux:** H.264 (8-bit 4:2:0, progressive and MBAFF), VP9 (8- and
+  10-bit 4:2:0) and VP8 decode on the GPU through VA-API, libva loaded at runtime. VA-API leaves
+  the stream's headers, picture order and references to the application; ours are checked
+  picture by picture against a software decoder, and against what ffmpeg sends the driver.
+  HEVC and AV1 next.
 - **NVIDIA GPUs on Linux:** H.264, HEVC, VP8, VP9 and AV1 (8- and 10-bit) decode on the GPU
   through NVDEC, scaled to your display size on the GPU. Loaded from the driver at runtime:
   nothing to install or build.
@@ -223,8 +224,8 @@ if let Some(m) = player.metadata() {
 | Codec | Pure Rust (all platforms) | Windows (Media Foundation) | macOS (VideoToolbox) | Linux, NVIDIA (NVDEC) | Linux, AMD/Intel (VA-API) | User's ffmpeg |
 |---|---|---|---|---|---|---|
 | AV1 | ✅ rav1d | ✅ GPU¹ | ✅ GPU¹ ³ | ✅ GPU¹ | | ✅ |
-| VP9 | ✅ vp9-mt, multi-threaded | ✅ GPU¹ | ✅ GPU¹ ³ | ✅ GPU¹ | | ✅ |
-| VP8 | ✅ oximedia-codec | | | ✅ GPU¹ | | ✅ |
+| VP9 | ✅ vp9-mt, multi-threaded | ✅ GPU¹ | ✅ GPU¹ ³ | ✅ GPU¹ | ✅ GPU¹ | ✅ |
+| VP8 | ✅ oximedia-codec | | | ✅ GPU¹ | ✅ GPU¹ (Intel) | ✅ |
 | Apple ProRes (422, 4444, interlaced) | ✅ oxideav-prores | | ✅ GPU¹ ³ | | | ✅ |
 | H.264 / AVC | | ✅ GPU or software | ✅ GPU | ✅ GPU | ✅ GPU⁴ | ✅ |
 | H.265 / HEVC | | ✅ GPU² | ✅ GPU | ✅ GPU | | ✅ |
@@ -269,7 +270,7 @@ Each stream is offered to the backends in priority order; the first that claims 
 | `media-foundation` | Windows | H.264/HEVC/audio whenever Windows has a decoder. VP9/AV1 only with a GPU decoder (Windows' software ones are no faster than ours). |
 | `videotoolbox` | macOS | H.264/HEVC always; AV1/VP9/ProRes only with a hardware decoder. Audio only where the pure-Rust decoders have none (ALAC, AC-3, E-AC-3, xHE-AAC). |
 | `nvdec` | Linux, NVIDIA | Video the GPU decodes at the stream's size. VP8/VP9/AV1 only with `prefer_hardware` (otherwise after `native`). |
-| `vaapi` | Linux, AMD/Intel | H.264 the GPU decodes (8-bit 4:2:0, frames). NVIDIA's VA-API driver is left to `nvdec`. |
+| `vaapi` | Linux, AMD/Intel | H.264 (8-bit 4:2:0, frames), VP9 (8- and 10-bit 4:2:0) and VP8 the GPU decodes, at sizes its driver takes. NVIDIA's VA-API driver is left to `nvdec`. |
 | `native` | all | The pure-Rust decoders. |
 | `ffmpeg-cli` | all | Whatever the user's `ffmpeg -decoders` lists. GPU decoding with `-hwaccel auto`. |
 

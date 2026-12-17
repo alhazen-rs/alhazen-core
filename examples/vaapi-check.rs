@@ -1,6 +1,8 @@
-//! `vaapi-check <file>`: decodes a file's H.264 through VA-API (an AMD or Intel GPU) and prints
+//! `vaapi-check <file>`: decodes a file's H.264, VP8 or VP9 through VA-API (an AMD or Intel GPU) and prints
 //! each picture's MD5, as `ffmpeg -i <file> -f framemd5 -pix_fmt yuv420p -` would, so the two can
 //! be compared line by line. Then a summary: pictures, time, the driver.
+//! `ALHAZEN_TEN_BIT=1` keeps 10-bit pictures' samples, hashed as
+//! `-pix_fmt yuv420p10le` hashes them.
 //! `ALHAZEN_VAAPI_ANY_DRIVER=1` lets it run on NVIDIA's VA-API driver too.
 
 #[cfg(not(all(target_os = "linux", feature = "vaapi", feature = "native")))]
@@ -23,7 +25,8 @@ fn main() {
     let format = alhazen_core::demux::probe(src.as_mut()).expect("probe").expect("not a media file");
     let mut demuxer = Registry::empty_with_native().open_demuxer(&source, format, src, None).expect("demuxer");
     let stream = demuxer.streams().iter().find(|s| s.kind == StreamKind::Video).cloned().expect("no video");
-    let mut decoder = match alhazen_core::vaapi::VaapiVideoDecoder::new(&stream) {
+    let prefs = alhazen_core::output::OutputPrefs { ten_bit: std::env::var_os("ALHAZEN_TEN_BIT").is_some(), ..Default::default() };
+    let mut decoder = match alhazen_core::vaapi::VaapiVideoDecoder::new(&stream, prefs) {
         Ok(d) => d,
         Err(e) => {
             println!("FAIL: VA-API decoder: {e}");
@@ -34,10 +37,10 @@ fn main() {
     let mut count = 0usize;
     let mut print = |frame: DecodedFrame| {
         let DecodedFrame::Yuv(f) = frame else { return };
-        let YuvPlanes::U8(planes) = &f.planes else { return };
         let mut md5 = Md5::new();
-        for p in planes {
-            md5.update(p);
+        match &f.planes {
+            YuvPlanes::U8(planes) => planes.iter().for_each(|p| md5.update(p)),
+            YuvPlanes::U16(planes) => planes.iter().flatten().for_each(|s| md5.update(s.to_le_bytes())),
         }
         let digest: String = md5.finalize().iter().map(|b| format!("{b:02x}")).collect();
         println!("{count} {}x{} {digest}", f.width, f.height);
