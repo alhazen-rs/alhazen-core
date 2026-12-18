@@ -126,7 +126,9 @@ pub fn chroma_size(layout: PixelLayout, width: u32, height: u32) -> (u32, u32) {
     }
 }
 
+/// More variants may come in later releases (new kinds of frame), so a `match` needs a `_` arm.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum DecodedFrame {
     Yuv(YuvFrame),
     /// Already converted on the GPU: tightly packed SDR BGRA (tone mapped when the source is HDR),

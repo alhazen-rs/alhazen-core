@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use crate::decode::YuvFrame;
 
+/// More variants may come in later releases (new kinds of frame), so a `match` needs a `_` arm.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum VideoFrame {
     /// Tightly packed BGRA, `width * 4` bytes per row. Always SDR.
     Bgra { width: u32, height: u32, bgra: Arc<[u8]>, pts: Duration },
@@ -95,6 +97,7 @@ impl FramePool {
 
 /// A frame format the renderer can draw (`PlayerConfig::frame_formats`, most preferred first).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FrameFormat {
     /// BGRA, always SDR; always available as the fallback.
     Bgra,
