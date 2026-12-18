@@ -37,7 +37,7 @@ if let Some(frame) = player.current_frame() { /* draw it */ }
   VideoToolbox, plus AV1, VP9 and ProRes on Macs with hardware for them; ALAC, AC-3, E-AC-3 and
   xHE-AAC through AudioToolbox. Nothing to install (Apple Silicon, macOS 12 or later).
 - **AMD and Intel GPUs on Linux:** H.264 (8-bit 4:2:0, progressive and MBAFF), HEVC (Main and
-  Main 10), AV1 (profile 0, 8- and 10-bit; film grain is handed to the driver, not yet checked on hardware), VP9 (8- and 10-bit
+  Main 10), AV1 (profile 0, 8- and 10-bit; not fully tested on AMD or Intel hardware yet), VP9 (8- and 10-bit
   4:2:0) and VP8 decode on the GPU through VA-API, libva loaded at runtime. VA-API leaves
   the stream's headers, picture order and references to the application; ours are checked
   picture by picture against a software decoder, and against what ffmpeg sends the driver.
@@ -272,7 +272,7 @@ decoder is used.
 elsewhere the pure-Rust decoder is used.
 ⁴ 8-bit 4:2:0, progressive or MBAFF; field pictures and FMO go to the next backend.
 ⁵ Main and Main 10 (4:2:0, 8- and 10-bit); range extensions, screen content and level 8.5 streams go to the next backend.
-⁶ Profile 0 (4:2:0, 8- and 10-bit) on GPUs that decode AV1 (AMD RDNA 2 and newer, Intel Xe and newer).
+⁶ Profile 0 (4:2:0, 8- and 10-bit) on GPUs that decode AV1 (AMD RDNA 2 and newer, Intel Xe and newer). Not fully tested on those GPUs yet.
 
 8- and 10-bit video is supported. Frames are delivered as 8-bit BGRA, converted with the
 stream's BT.601/BT.709 matrix and range.

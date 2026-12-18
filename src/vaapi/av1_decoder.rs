@@ -1,6 +1,8 @@
 //! AV1 through VA-API: profile 0 (4:2:0), 8- and 10-bit. Each frame's tiles go to the GPU with
 //! the parameters VA-API wants filled in (see [`super::av1`] for where they come from); frames
 //! come back from GPU surfaces as they're shown.
+//!
+//! Not fully tested yet: no AMD or Intel GPU with AV1 has run it (film grain included).
 
 use std::collections::VecDeque;
 use std::time::Duration;
