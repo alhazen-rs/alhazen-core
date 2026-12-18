@@ -35,6 +35,10 @@ fn wanted(vendor: &str) -> bool {
 impl Display {
     /// The first render node with an AMD or Intel driver.
     pub fn open() -> Result<Display> {
+        // CUDA first, always, as `Registry` probes: NVIDIA's VA-API driver loads CUDA while libva
+        // holds the loader's lock, so a first `cuInit` on another thread at that moment (NVDEC's
+        // probe) deadlocks against it. Done once, this keeps every thread to one order.
+        crate::nvdec::available();
         let va = Va::get().map_err(|e| Error::Unsupported(if e.is_empty() { "VA-API" } else { "VA-API (libva not found)" }))?;
         let mut last = None;
         for n in 128..192 {

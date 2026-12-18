@@ -201,12 +201,9 @@ fn frames_are_scaled_to_the_output_size() {
 #[test]
 fn vaapi_frames_arrive_as_dmabuf_when_asked() {
     use alhazen_core::{FrameFormat, VideoFrame};
-    if alhazen_core::vaapi::VaapiVideoDecoder::new(
-        &alhazen_core::demux::StreamInfo::new(0, alhazen_core::demux::StreamKind::Video, alhazen_core::demux::Codec::H264),
-        Default::default(),
-    )
-    .is_err()
-    {
+    // The process-wide cached probe: opening a second VA-API display here, while other tests
+    // start NVDEC, can deadlock NVIDIA's VA-API driver against CUDA.
+    if !alhazen_core::vaapi::available() {
         eprintln!("no VA-API GPU: skipped");
         return;
     }
