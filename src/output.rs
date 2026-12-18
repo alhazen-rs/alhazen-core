@@ -11,6 +11,8 @@ pub struct OutputPrefs {
     pub native: bool,
     /// Keep 10-bit samples (`YuvPlanes::U16`) instead of shifting them to 8 bits.
     pub ten_bit: bool,
+    /// Linux: the decoder may emit `DecodedFrame::DmaBuf`, its pictures exported without a copy.
+    pub dmabuf: bool,
 }
 
 impl OutputPrefs {
@@ -19,6 +21,7 @@ impl OutputPrefs {
             gpu_bgra: !planes_first(formats),
             native: cfg!(target_os = "macos") && formats.contains(&FrameFormat::Native),
             ten_bit: formats.contains(&FrameFormat::Yuv10) || hdr_source(stream),
+            dmabuf: cfg!(target_os = "linux") && formats.contains(&FrameFormat::DmaBuf),
         }
     }
 }
@@ -27,7 +30,7 @@ impl OutputPrefs {
 pub(crate) fn planes_first(formats: &[FrameFormat]) -> bool {
     formats
         .iter()
-        .find(|f| **f != FrameFormat::Native)
+        .find(|f| !matches!(f, FrameFormat::Native | FrameFormat::DmaBuf))
         .is_some_and(|f| matches!(f, FrameFormat::Yuv | FrameFormat::Yuv10))
 }
 
@@ -52,7 +55,7 @@ mod tests {
     #[test]
     fn default_bgra_wants_gpu_bgra_8bit() {
         let p = OutputPrefs::for_stream(&[FrameFormat::Bgra], &video());
-        assert_eq!(p, OutputPrefs { gpu_bgra: true, native: false, ten_bit: false });
+        assert_eq!(p, OutputPrefs { gpu_bgra: true, native: false, ten_bit: false, dmabuf: false });
     }
 
     #[test]
@@ -66,6 +69,15 @@ mod tests {
         let p = OutputPrefs::for_stream(&[FrameFormat::Native, FrameFormat::Bgra], &video());
         assert_eq!(p.native, cfg!(target_os = "macos"));
         assert!(p.gpu_bgra);
+    }
+
+    #[test]
+    fn dmabuf_is_linux_only_and_keeps_bgra_as_the_fallback() {
+        let p = OutputPrefs::for_stream(&[FrameFormat::DmaBuf, FrameFormat::Bgra], &video());
+        assert_eq!(p.dmabuf, cfg!(target_os = "linux"));
+        assert!(p.gpu_bgra, "decoders that can't export still convert to BGRA on the GPU");
+        assert!(!planes_first(&[FrameFormat::DmaBuf, FrameFormat::Bgra]));
+        assert!(planes_first(&[FrameFormat::DmaBuf, FrameFormat::Yuv]));
     }
 
     #[test]

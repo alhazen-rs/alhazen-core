@@ -3517,6 +3517,51 @@ pub type VASliceParameterBufferVP9 = _VASliceParameterBufferVP9;
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 
+// va_drmcommon.h: a surface exported as DMA-BUF file descriptors.
+pub const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: u32 = 0x4000_0000;
+pub const VA_EXPORT_SURFACE_READ_ONLY: u32 = 0x0001;
+pub const VA_EXPORT_SURFACE_SEPARATE_LAYERS: u32 = 0x0004;
+pub const VA_EXPORT_SURFACE_COMPOSED_LAYERS: u32 = 0x0008;
+
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VADRMPRIMEObject {
+    pub fd: c_int,
+    pub size: u32,
+    pub drm_format_modifier: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VADRMPRIMELayer {
+    pub drm_format: u32,
+    pub num_planes: u32,
+    pub object_index: [u32; 4],
+    pub offset: [u32; 4],
+    pub pitch: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VADRMPRIMESurfaceDescriptor {
+    pub fourcc: u32,
+    pub width: u32,
+    pub height: u32,
+    pub num_objects: u32,
+    pub objects: [VADRMPRIMEObject; 4],
+    pub num_layers: u32,
+    pub layers: [VADRMPRIMELayer; 4],
+}
+
+// Sizes and offsets as the C compiler lays out va_drmcommon.h.
+const _: () = {
+    assert!(size_of::<VADRMPRIMESurfaceDescriptor>() == 312);
+    assert!(size_of::<VADRMPRIMEObject>() == 16);
+    assert!(core::mem::offset_of!(VADRMPRIMESurfaceDescriptor, objects) == 16);
+    assert!(core::mem::offset_of!(VADRMPRIMESurfaceDescriptor, num_layers) == 80);
+    assert!(core::mem::offset_of!(VADRMPRIMESurfaceDescriptor, layers) == 84);
+};
+
 /// libva's entry points, from the libraries found at runtime.
 pub struct Va {
     _va: libloading::Library,
@@ -3551,6 +3596,8 @@ pub struct Va {
     pub vaMapBuffer: unsafe extern "C" fn(VADisplay, VABufferID, *mut *mut c_void) -> VAStatus,
     pub vaUnmapBuffer: unsafe extern "C" fn(VADisplay, VABufferID) -> VAStatus,
     pub vaQuerySurfaceAttributes: unsafe extern "C" fn(VADisplay, VAConfigID, *mut VASurfaceAttrib, *mut c_uint) -> VAStatus,
+    /// libva 2.1 and later; `None` before that (DMA-BUF frames then aren't offered).
+    pub vaExportSurfaceHandle: Option<unsafe extern "C" fn(VADisplay, VASurfaceID, u32, u32, *mut c_void) -> VAStatus>,
 }
 
 impl Va {
@@ -3598,6 +3645,7 @@ impl Va {
                 vaMapBuffer: sym!(va, "vaMapBuffer"),
                 vaUnmapBuffer: sym!(va, "vaUnmapBuffer"),
                 vaQuerySurfaceAttributes: sym!(va, "vaQuerySurfaceAttributes"),
+                vaExportSurfaceHandle: va.get(b"vaExportSurfaceHandle\0").ok().map(|f| *f),
                 _va: va,
                 _drm: drm,
             })

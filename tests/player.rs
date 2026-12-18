@@ -193,3 +193,52 @@ fn frames_are_scaled_to_the_output_size() {
         player.current_frame().filter(|f| f.size() == (320, 240))
     });
 }
+
+/// DMA-BUF frames reach the app through the player, played and seeked, while it holds a few.
+/// Needs a VA-API GPU (AMD or Intel, or NVIDIA's driver with `ALHAZEN_VAAPI_ANY_DRIVER=1`);
+/// skipped without one.
+#[cfg(all(target_os = "linux", feature = "vaapi"))]
+#[test]
+fn vaapi_frames_arrive_as_dmabuf_when_asked() {
+    use alhazen_core::{FrameFormat, VideoFrame};
+    if alhazen_core::vaapi::VaapiVideoDecoder::new(
+        &alhazen_core::demux::StreamInfo::new(0, alhazen_core::demux::StreamKind::Video, alhazen_core::demux::Codec::H264),
+        Default::default(),
+    )
+    .is_err()
+    {
+        eprintln!("no VA-API GPU: skipped");
+        return;
+    }
+    let clock = Arc::new(MockClock::new());
+    let config = PlayerConfig {
+        clock: Some(clock.clone()),
+        decoder_threads: 2,
+        audio_output: AudioOutputConfig::Disabled,
+        frame_formats: vec![FrameFormat::DmaBuf, FrameFormat::Bgra],
+        backend_order: Some(vec!["vaapi"]),
+        ..Default::default()
+    };
+    let player = Player::open(fixture("h264_bt709.mp4"), config).unwrap();
+    let first = wait_for("first frame", || player.current_frame());
+    let VideoFrame::DmaBuf(d) = &first else { panic!("expected a DMA-BUF frame, got {first:?}") };
+    assert_eq!(d.drm_format(), alhazen_core::dmabuf::fourcc::NV12);
+    assert_eq!(d.planes().len(), 2);
+    assert_eq!(player.stats().conversion, "zero-copy");
+    // Hold frames as a renderer would while playing through and seeking back.
+    let mut held = vec![first.clone()];
+    player.play();
+    for _ in 0..20 {
+        clock.advance(Duration::from_millis(40));
+        if let Some(f) = player.current_frame() {
+            assert!(matches!(f, VideoFrame::DmaBuf(_)));
+            held.push(f);
+            if held.len() > 4 {
+                held.remove(0);
+            }
+        }
+    }
+    player.seek(Duration::ZERO);
+    let after = wait_for("frame after seek", || player.current_frame().filter(|f| f.pts() < Duration::from_millis(100)));
+    assert!(matches!(after, VideoFrame::DmaBuf(_)));
+}

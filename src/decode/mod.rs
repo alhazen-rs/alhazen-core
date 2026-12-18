@@ -135,6 +135,9 @@ pub enum DecodedFrame {
     /// macOS: VideoToolbox's own pixel buffer, kept for zero-copy drawing (SDR only).
     #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
     Native(crate::apple::NativeFrame),
+    /// Linux: the GPU's picture exported as DMA-BUF (only when `OutputPrefs::dmabuf` asks).
+    #[cfg(target_os = "linux")]
+    DmaBuf(crate::dmabuf::DmaBufFrame),
 }
 
 impl DecodedFrame {
@@ -144,6 +147,8 @@ impl DecodedFrame {
             DecodedFrame::Bgra { pts, .. } => *pts,
             #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
             DecodedFrame::Native(f) => f.pts,
+            #[cfg(target_os = "linux")]
+            DecodedFrame::DmaBuf(f) => f.pts(),
         }
     }
 }

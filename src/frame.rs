@@ -16,6 +16,10 @@ pub enum VideoFrame {
     /// macOS: VideoToolbox's pixel buffer, for drawing without a copy (`FrameFormat::Native`).
     #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
     Native(crate::apple::NativeFrame),
+    /// Linux: the GPU's picture as DMA-BUF file descriptors, for drawing without a copy
+    /// (`FrameFormat::DmaBuf`).
+    #[cfg(target_os = "linux")]
+    DmaBuf(crate::dmabuf::DmaBufFrame),
 }
 
 impl VideoFrame {
@@ -25,6 +29,8 @@ impl VideoFrame {
             VideoFrame::Yuv(f) => f.pts,
             #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
             VideoFrame::Native(f) => f.pts,
+            #[cfg(target_os = "linux")]
+            VideoFrame::DmaBuf(f) => f.pts(),
         }
     }
     pub fn size(&self) -> (u32, u32) {
@@ -33,6 +39,8 @@ impl VideoFrame {
             VideoFrame::Yuv(f) => (f.width, f.height),
             #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
             VideoFrame::Native(f) => (f.width, f.height),
+            #[cfg(target_os = "linux")]
+            VideoFrame::DmaBuf(f) => (f.width(), f.height()),
         }
     }
 }
@@ -96,6 +104,11 @@ pub enum FrameFormat {
     Yuv10,
     /// macOS: VideoToolbox's own pixel buffer, for zero-copy drawing (SDR sources only).
     Native,
+    /// Linux: the GPU's picture as DMA-BUF file descriptors (`VideoFrame::DmaBuf`), for zero-copy
+    /// drawing through EGL, Vulkan or Wayland. NV12, or P010 for 10-bit sources, with the colour
+    /// description; the renderer converts. Offered by GPU decoders that can export their
+    /// pictures; the rest fall back to the next format listed.
+    DmaBuf,
 }
 
 struct Inner {
