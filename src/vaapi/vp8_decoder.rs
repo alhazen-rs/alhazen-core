@@ -84,7 +84,7 @@ impl Vp8Decoder {
         let h = vp8::parse(data, &mut self.state)?;
         let (w, ht) = (self.state.width, self.state.height);
         // Three references, the picture being decoded, and one spare.
-        if self.gpu.session((VAProfileVP8Version0_3, w.next_multiple_of(16), ht.next_multiple_of(16), 5))? {
+        if self.gpu.session((VAProfileVP8Version0_3, w.next_multiple_of(16), ht.next_multiple_of(16), 5, false))? {
             self.refs = None;
         }
         let refs = self.refs;

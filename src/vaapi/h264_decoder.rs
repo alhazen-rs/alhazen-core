@@ -73,7 +73,7 @@ impl H264Decoder {
         let (w, h) = sps.coded_size();
         // The buffer, the picture being decoded, and two spare for the copy out.
         let count = sps.dpb_frames() + 3;
-        if self.gpu.session((profile, w, h, count))? {
+        if self.gpu.session((profile, w, h, count, false))? {
             self.dpb.clear();
         }
         Ok(())

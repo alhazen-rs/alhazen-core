@@ -112,7 +112,7 @@ impl Vp9Decoder {
             let held = |s| slots.iter().flatten().any(|p: &Picture| p.surface == s);
             let mut made = Err(Error::Unsupported("a picture size the GPU doesn't decode"));
             for (w, h) in [big, stream, size] {
-                made = self.gpu.session_keeping((profile, w, h, 10), held);
+                made = self.gpu.session_keeping((profile, w, h, 10, ten_bit), held);
                 if made.is_ok() {
                     break;
                 }

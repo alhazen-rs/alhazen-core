@@ -11,8 +11,9 @@ use crate::color::ColorInfo;
 use crate::decode::{PixelLayout, YuvFrame, YuvPlanes, chroma_size};
 use crate::{Error, Result};
 
-/// What a session is made for: profile, picture size, surface count.
-pub type Key = (VAProfile, u32, u32, usize);
+/// What a session is made for: profile, picture size, surface count, and whether its surfaces
+/// hold 10-bit samples (AV1's profile 0 is 8- or 10-bit alike).
+pub type Key = (VAProfile, u32, u32, usize, bool);
 
 /// Surfaces of one size, made together.
 struct Pool {
@@ -59,6 +60,12 @@ impl Buffers<'_> {
         Ok(())
     }
 
+    /// An array of `T`s as one buffer of `items.len()` elements (AV1's per-tile slice parameters).
+    pub fn add_array<T>(&mut self, kind: VABufferType, items: &mut [T]) -> Result<()> {
+        self.ids.push(self.gpu.buffer_elements(kind, items.as_mut_ptr().cast(), size_of::<T>(), items.len())?);
+        Ok(())
+    }
+
     pub fn add_bytes(&mut self, kind: VABufferType, data: &[u8]) -> Result<()> {
         // libva copies the bytes in, without writing to them.
         self.ids.push(self.gpu.buffer_bytes(kind, data.as_ptr().cast_mut().cast(), data.len())?);
@@ -72,11 +79,6 @@ impl Drop for Buffers<'_> {
             unsafe { (self.gpu.display.va.vaDestroyBuffer)(self.gpu.display.dpy, *id) };
         }
     }
-}
-
-/// The surface format a profile decodes into.
-fn ten_bit(profile: VAProfile) -> bool {
-    profile == VAProfileVP9Profile2
 }
 
 impl Gpu {
@@ -116,10 +118,10 @@ impl Gpu {
             self.retired.push(old);
         }
         self.release(held);
-        let (profile, w, h, count) = key;
+        let (profile, w, h, count, deep) = key;
         let count = count + self.spares;
         let (va, dpy) = (self.display.va, self.display.dpy);
-        let format = if ten_bit(profile) { VA_RT_FORMAT_YUV420_10 } else { VA_RT_FORMAT_YUV420 };
+        let format = if deep { VA_RT_FORMAT_YUV420_10 } else { VA_RT_FORMAT_YUV420 };
         let mut config = VA_INVALID_ID;
         let mut attribs = [VAConfigAttrib { type_: VAConfigAttribRTFormat, value: format }];
         self.display.check(unsafe { (va.vaCreateConfig)(dpy, profile, VAEntrypointVLD, attribs.as_mut_ptr(), 1, &mut config) }, "config")?;
@@ -145,7 +147,7 @@ impl Gpu {
             }
             return Err(e);
         }
-        self.session = Some(Session { config, context, pool: Pool { surfaces, size, ten_bit: ten_bit(profile) }, key, limits });
+        self.session = Some(Session { config, context, pool: Pool { surfaces, size, ten_bit: deep }, key, limits });
         Ok(true)
     }
 
@@ -292,9 +294,13 @@ impl Gpu {
     }
 
     fn buffer_bytes(&self, kind: VABufferType, data: *mut core::ffi::c_void, size: usize) -> Result<VABufferID> {
+        self.buffer_elements(kind, data, size, 1)
+    }
+
+    fn buffer_elements(&self, kind: VABufferType, data: *mut core::ffi::c_void, size: usize, count: usize) -> Result<VABufferID> {
         let context = self.current()?.context;
         let mut id = VA_INVALID_ID;
-        self.display.check(unsafe { (self.display.va.vaCreateBuffer)(self.display.dpy, context, kind, size as u32, 1, data, &mut id) }, "buffer")?;
+        self.display.check(unsafe { (self.display.va.vaCreateBuffer)(self.display.dpy, context, kind, size as u32, count as u32, data, &mut id) }, "buffer")?;
         Ok(id)
     }
 

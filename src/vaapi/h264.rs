@@ -34,17 +34,26 @@ pub fn unescape(data: &[u8]) -> Vec<u8> {
 pub struct Bits<'a> {
     data: &'a [u8],
     at: usize,
+    /// Named in errors ("H.264", "HEVC").
+    codec: &'static str,
 }
 
 impl<'a> Bits<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        Bits { data, at: 0 }
+        Self::named(data, "H.264")
+    }
+    /// A reader whose errors name `codec`.
+    pub fn named(data: &'a [u8], codec: &'static str) -> Self {
+        Bits { data, at: 0, codec }
+    }
+    fn bad(&self, what: &str) -> Error {
+        Error::Decode(format!("{}: {what}", self.codec))
     }
     pub fn position(&self) -> usize {
         self.at
     }
     pub fn bit(&mut self) -> Result<bool> {
-        let byte = *self.data.get(self.at / 8).ok_or_else(|| bad("header runs past its end"))?;
+        let byte = *self.data.get(self.at / 8).ok_or_else(|| self.bad("header runs past its end"))?;
         self.at += 1;
         Ok(byte >> (7 - (self.at - 1) % 8) & 1 == 1)
     }
@@ -63,7 +72,7 @@ impl<'a> Bits<'a> {
         while !self.bit()? {
             zeros += 1;
             if zeros > 31 {
-                return Err(bad("bad exp-Golomb code"));
+                return Err(self.bad("bad exp-Golomb code"));
             }
         }
         let rest = self.bits(zeros)?;
@@ -74,7 +83,7 @@ impl<'a> Bits<'a> {
         Ok(if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) } as i32)
     }
     /// Whether anything but the trailing bits is left (7.2).
-    fn more_rbsp_data(&self) -> bool {
+    pub fn more_rbsp_data(&self) -> bool {
         let Some(last) = self.data.iter().rposition(|b| *b != 0) else { return false };
         let stop = last * 8 + 7 - self.data[last].trailing_zeros() as usize;
         self.at < stop
