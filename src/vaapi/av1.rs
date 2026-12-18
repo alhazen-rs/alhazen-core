@@ -843,9 +843,9 @@ impl State {
                 let view = State { slots };
                 view.set_frame_refs(seq, &mut h, last, gold)?;
             }
-            for i in 0..REFS_PER_FRAME {
+            for idx in h.ref_frame_idx.iter_mut() {
                 if !short {
-                    h.ref_frame_idx[i] = b.f(3)? as usize;
+                    *idx = b.f(3)? as usize;
                 }
                 if seq.frame_id_numbers_present {
                     b.f(seq.delta_frame_id_length)?; // delta_frame_id_minus_1
@@ -1249,9 +1249,9 @@ fn lr_params(seq: &SequenceHeader, h: &mut FrameHeader, b: &mut Bits) -> Result<
     // Remap_Lr_Type: lr_type 0 none, 1 switchable, 2 Wiener, 3 self-guided.
     const REMAP: [u32; 4] = [0, 3, 1, 2];
     let (mut uses_lr, mut uses_chroma_lr) = (false, false);
-    for i in 0..seq.num_planes() as usize {
-        h.restoration_type[i] = REMAP[b.f(2)? as usize];
-        if h.restoration_type[i] != 0 {
+    for (i, lr_type) in h.restoration_type.iter_mut().enumerate().take(seq.num_planes() as usize) {
+        *lr_type = REMAP[b.f(2)? as usize];
+        if *lr_type != 0 {
             uses_lr = true;
             uses_chroma_lr |= i > 0;
         }
@@ -1463,21 +1463,21 @@ fn film_grain_params(seq: &SequenceHeader, h: &mut FrameHeader, b: &mut Bits, sl
     g.ar_coeff_lag = b.f(2)?;
     let num_pos_luma = (2 * g.ar_coeff_lag * (g.ar_coeff_lag + 1)) as usize;
     let num_pos_chroma = if g.num_y_points > 0 {
-        for i in 0..num_pos_luma {
-            g.ar_coeffs_y[i] = (b.f(8)? as i32 - 128) as i8;
+        for c in g.ar_coeffs_y.iter_mut().take(num_pos_luma) {
+            *c = (b.f(8)? as i32 - 128) as i8;
         }
         num_pos_luma + 1
     } else {
         num_pos_luma
     };
     if g.chroma_scaling_from_luma || g.num_cb_points > 0 {
-        for i in 0..num_pos_chroma {
-            g.ar_coeffs_cb[i] = (b.f(8)? as i32 - 128) as i8;
+        for c in g.ar_coeffs_cb.iter_mut().take(num_pos_chroma) {
+            *c = (b.f(8)? as i32 - 128) as i8;
         }
     }
     if g.chroma_scaling_from_luma || g.num_cr_points > 0 {
-        for i in 0..num_pos_chroma {
-            g.ar_coeffs_cr[i] = (b.f(8)? as i32 - 128) as i8;
+        for c in g.ar_coeffs_cr.iter_mut().take(num_pos_chroma) {
+            *c = (b.f(8)? as i32 - 128) as i8;
         }
     }
     g.ar_coeff_shift_minus_6 = b.f(2)?;
