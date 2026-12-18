@@ -148,7 +148,7 @@ preferred first; `Bgra` is always the fallback:
 | `Yuv` | `VideoFrame::Yuv`, 8-bit planes + `ColorInfo` | Your own YUV shader |
 | `Yuv10` | `VideoFrame::Yuv`, 10-bit planes + HDR metadata (primaries, PQ/HLG, mastering, MaxCLL) | HDR-capable renderers |
 | `Native` (macOS) | `VideoFrame::Native`, VideoToolbox's IOSurface-backed pixel buffer | Zero-copy drawing (Metal, GPUI's `paint_surface`) |
-| `DmaBuf` (Linux) | `VideoFrame::DmaBuf`, the GPU's picture as DMA-BUF file descriptors (NV12, or P010 for 10-bit) with DRM modifier, planes and colour description | Zero-copy drawing (EGL, Vulkan, Wayland). VA-API (AMD, Intel) exports; other decoders fall back to the next format listed |
+| `DmaBuf` (Linux) | `VideoFrame::DmaBuf`, the GPU's picture as DMA-BUF file descriptors (NV12, or P010 for 10-bit) with DRM modifier, planes and colour description | Zero-copy drawing (EGL, Vulkan, Wayland). VA-API (AMD, Intel) exports; NVDEC exports only where CUDA reports DMA-BUF support (`CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED`, which an RTX 4060 on driver 620.85 doesn't); everywhere else the next format listed is used |
 
 A `DmaBuf` frame keeps its GPU picture from being decoded into again until it and its clones
 are dropped, so hold only the few frames you draw (the decoder keeps eight spares).

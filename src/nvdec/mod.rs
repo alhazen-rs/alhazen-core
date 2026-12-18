@@ -10,6 +10,8 @@ mod backend;
 #[cfg(all(target_os = "linux", feature = "nvdec"))]
 mod decoder;
 #[cfg(all(target_os = "linux", feature = "nvdec"))]
+mod export;
+#[cfg(all(target_os = "linux", feature = "nvdec"))]
 pub use backend::NvdecBackend;
 #[cfg(all(target_os = "linux", feature = "nvdec"))]
 pub use decoder::NvdecVideoDecoder;

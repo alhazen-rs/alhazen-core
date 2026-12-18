@@ -47,6 +47,19 @@ fn device() -> Option<(&'static Api, CUdevice)> {
 }
 
 /// Whether NVDEC can be used (driver present, a CUDA device exists); creates no context.
+/// Whether the driver and GPU can export CUDA memory as DMA-BUF (CUDA 11.7+, a GPU and kernel
+/// module that support it).
+pub fn dmabuf() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let Some((api, dev)) = device() else { return false };
+        let (Some(attribute), Some(_)) = (api.cuDeviceGetAttribute, api.cuMemGetHandleForAddressRange) else { return false };
+        let mut v = 0;
+        // SAFETY: a valid device and out-pointer.
+        unsafe { attribute(&mut v, CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, dev) == CUDA_SUCCESS && v == 1 }
+    })
+}
+
 pub fn present() -> bool {
     device().is_some()
 }
