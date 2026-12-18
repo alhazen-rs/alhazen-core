@@ -642,3 +642,84 @@ fn the_player_converts_on_the_gpu() {
     let stats = player.stats();
     assert_eq!((stats.video_backend, stats.conversion, stats.hdr), (Some("nvdec"), "gpu", alhazen_core::Transfer::Pq));
 }
+
+/// `name`'s pictures as DMA-BUF (`OutputPrefs::dmabuf`), each mapped and unpacked to I420, while
+/// the last six are held as a renderer would. Empty when CUDA can't export DMA-BUF here.
+fn decode_dmabuf(name: &str) -> Vec<(u32, u32, Vec<u8>)> {
+    use std::os::fd::AsRawFd;
+    let mut d = demuxer(name);
+    let s = video(d.as_ref());
+    let prefs = alhazen_core::OutputPrefs { dmabuf: true, ..Default::default() };
+    let mut dec = NvdecVideoDecoder::new(&s, prefs).unwrap();
+    let (mut out, mut held) = (vec![], std::collections::VecDeque::new());
+    let mut take = |frame: DecodedFrame| {
+        let DecodedFrame::DmaBuf(f) = frame else { return false };
+        let o = &f.objects()[0];
+        assert_eq!(o.modifier, 0, "linear");
+        // SAFETY: a read-only shared mapping of the whole object, unmapped below.
+        let map = unsafe { libc::mmap(std::ptr::null_mut(), o.size as usize, libc::PROT_READ, libc::MAP_SHARED, o.fd().as_raw_fd(), 0) };
+        if map == libc::MAP_FAILED {
+            // CUDA device memory exported as DMA-BUF needn't be mappable by the CPU.
+            eprintln!("{name}: DMA-BUF exported but not mappable here ({}): pixels not compared", std::io::Error::last_os_error());
+            return false;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(map.cast::<u8>(), o.size as usize) };
+        let (w, h) = (f.width() as usize, f.height() as usize);
+        let (y, uv) = (f.planes()[0], f.planes()[1]);
+        let mut i420 = Vec::new();
+        for row in 0..h {
+            let at = y.offset as usize + row * y.pitch as usize;
+            i420.extend_from_slice(&bytes[at..at + w]);
+        }
+        for half in 0..2 {
+            for row in 0..h.div_ceil(2) {
+                let at = uv.offset as usize + row * uv.pitch as usize;
+                i420.extend(bytes[at..at + w.div_ceil(2) * 2].iter().skip(half).step_by(2));
+            }
+        }
+        unsafe { libc::munmap(map, o.size as usize) };
+        out.push((f.width(), f.height(), i420));
+        held.push_back(f);
+        if held.len() > 6 {
+            held.pop_front();
+        }
+        true
+    };
+    while let Some(p) = d.next_packet().unwrap() {
+        if p.stream != s.id {
+            continue;
+        }
+        dec.send_packet(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
+        while let Some(f) = dec.receive_frame().unwrap() {
+            if !take(f) {
+                return vec![]; // copied out (no DMA-BUF export here), or not mappable
+            }
+        }
+    }
+    dec.send_eof();
+    while let Some(f) = dec.receive_frame().unwrap() {
+        take(f);
+    }
+    out
+}
+
+#[test]
+fn dmabuf_pictures_match_the_copied_ones() {
+    if !gpu() {
+        return;
+    }
+    for name in ["h264_aac.mp4", "hevc.mkv"] {
+        let exported = decode_dmabuf(name);
+        if exported.is_empty() {
+            eprintln!("skipped: CUDA can't export DMA-BUF on this machine, or its export can't be mapped");
+            return;
+        }
+        let copied = decode(name, None);
+        assert_eq!(exported.len(), copied.len(), "{name}: frames");
+        for (i, ((w, h, i420), f)) in exported.iter().zip(&copied).enumerate() {
+            assert_eq!((*w, *h), (f.width, f.height), "{name} frame {i}: size");
+            let alhazen_core::decode::YuvPlanes::U8(planes) = &f.planes else { panic!("8-bit") };
+            assert!(*i420 == planes.concat(), "{name} frame {i}: pixels differ from the copied picture");
+        }
+    }
+}

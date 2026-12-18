@@ -8,6 +8,8 @@ pub mod color;
 pub mod convert;
 pub mod decode;
 pub mod demux;
+#[cfg(target_os = "linux")]
+pub mod dmabuf;
 mod error;
 pub mod ffmpeg;
 pub mod frame;
@@ -29,6 +31,8 @@ pub use error::{Error, Result};
 pub use ffmpeg::FfmpegConfig;
 pub use color::{ColorInfo, HdrMetadata, Primaries, Transfer};
 pub use frame::{FrameFormat, VideoFrame};
+#[cfg(target_os = "linux")]
+pub use dmabuf::DmaBufFrame;
 pub use output::OutputPrefs;
 pub use player::{Player, PlayerConfig, PlayerEvent, PlayerState, PlayerStats, shared_thread_pool};
 pub use source::Source;

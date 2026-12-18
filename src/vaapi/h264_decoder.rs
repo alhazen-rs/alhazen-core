@@ -10,7 +10,7 @@ use super::h264::{self, Dpb, ListEntry, Picture, Pps, Reference, SliceHeader, Sp
 use super::session::Gpu;
 use super::sys::*;
 use crate::color::ColorInfo;
-use crate::decode::{ColorMatrix, DecodedFrame, VideoDecoder, YuvFrame};
+use crate::decode::{ColorMatrix, DecodedFrame, VideoDecoder};
 use crate::demux::{Packet, StreamInfo};
 use crate::nal::{AnnexB, ParamSetFormat};
 use crate::{Error, Result};
@@ -36,11 +36,17 @@ pub struct H264Decoder {
     stream_matrix: Option<u8>,
     stream_full_range: Option<bool>,
     scratch: Vec<u8>,
+    /// Pictures go to the app as DMA-BUF (`OutputPrefs::dmabuf`).
+    export: bool,
 }
 
 impl H264Decoder {
-    pub fn new(stream: &StreamInfo) -> Result<Self> {
-        let gpu = Gpu::open()?;
+    pub fn new(stream: &StreamInfo, dmabuf: bool) -> Result<Self> {
+        let mut gpu = Gpu::open()?;
+        let export = dmabuf && gpu.can_export();
+        if export {
+            gpu.set_exporting();
+        }
         let annexb = stream.extradata.as_deref().and_then(|c| AnnexB::from_config(ParamSetFormat::Avcc, c));
         Ok(H264Decoder {
             gpu,
@@ -53,6 +59,7 @@ impl H264Decoder {
             stream_matrix: stream.color_matrix,
             stream_full_range: stream.full_range,
             scratch: Vec::new(),
+            export,
         })
     }
 
@@ -66,7 +73,7 @@ impl H264Decoder {
         let (w, h) = sps.coded_size();
         // The buffer, the picture being decoded, and two spare for the copy out.
         let count = sps.dpb_frames() + 3;
-        if self.gpu.session((profile, w, h, count))? {
+        if self.gpu.session((profile, w, h, count, false))? {
             self.dpb.clear();
         }
         Ok(())
@@ -283,19 +290,19 @@ impl H264Decoder {
     /// Copies pictures off the GPU, in the order given.
     fn output(&mut self, pictures: &[Picture], sps: &Sps) -> Result<()> {
         for p in pictures.iter().filter(|p| !p.non_existing) {
-            let frame = self.read(p.surface, sps, p.pts)?;
-            self.frames.push_back(DecodedFrame::Yuv(frame));
+            let frame = self.picture(p.surface, sps, p.pts)?;
+            self.frames.push_back(frame);
         }
         Ok(())
     }
 
-    /// A surface's picture as I420, cropped as the SPS says.
-    fn read(&self, surface: VASurfaceID, sps: &Sps, pts: Duration) -> Result<YuvFrame> {
+    /// A surface's picture for the app, cropped as the SPS says.
+    fn picture(&mut self, surface: VASurfaceID, sps: &Sps, pts: Duration) -> Result<DecodedFrame> {
         let (x, y, w, h) = sps.display_rect();
         let (w, h) = (w & !1, h & !1);
         let matrix = sps.matrix_coefficients.and_then(ColorMatrix::from_h273).or_else(|| self.stream_matrix.and_then(ColorMatrix::from_h273)).unwrap_or_else(|| ColorMatrix::guess_for_height(h));
         let full_range = sps.full_range || self.stream_full_range == Some(true);
-        self.gpu.read(surface, (x, y, w, h), ColorInfo::sdr(matrix, full_range), pts, false)
+        self.gpu.output(surface, (x, y, w, h), ColorInfo::sdr(matrix, full_range), pts, false, self.export)
     }
 }
 

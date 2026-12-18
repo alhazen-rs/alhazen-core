@@ -1,6 +1,8 @@
 //! What every codec's decoder shares: the display, a context with its surfaces for one stream
 //! size, parameter buffers, and copying pictures off the GPU as I420.
 
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use super::display::Display;
@@ -9,8 +11,9 @@ use crate::color::ColorInfo;
 use crate::decode::{PixelLayout, YuvFrame, YuvPlanes, chroma_size};
 use crate::{Error, Result};
 
-/// What a session is made for: profile, picture size, surface count.
-pub type Key = (VAProfile, u32, u32, usize);
+/// What a session is made for: profile, picture size, surface count, and whether its surfaces
+/// hold 10-bit samples (AV1's profile 0 is 8- or 10-bit alike).
+pub type Key = (VAProfile, u32, u32, usize, bool);
 
 /// Surfaces of one size, made together.
 struct Pool {
@@ -35,7 +38,15 @@ pub struct Gpu {
     /// Surfaces of earlier sessions that pictures still need (VP9 references across a size
     /// change), kept until `release` finds them unused.
     retired: Vec<Pool>,
+    /// Surfaces handed to the app as DMA-BUF: not decoded into while their frame lives.
+    leases: Vec<(VASurfaceID, Weak<()>)>,
+    /// Extra surfaces per session for the pictures the app holds (`set_exporting`).
+    spares: usize,
 }
+
+/// Surfaces added to each session while exporting: the frame queue (4 by default) and the
+/// renderer (the picture on screen and the one before) hold exported pictures.
+const EXPORT_SPARES: usize = 8;
 
 /// Parameter buffers for one picture, let go of when dropped.
 pub struct Buffers<'a> {
@@ -46,6 +57,12 @@ pub struct Buffers<'a> {
 impl Buffers<'_> {
     pub fn add<T>(&mut self, kind: VABufferType, data: &mut T) -> Result<()> {
         self.ids.push(self.gpu.buffer_bytes(kind, (data as *mut T).cast(), size_of::<T>())?);
+        Ok(())
+    }
+
+    /// An array of `T`s as one buffer of `items.len()` elements (AV1's per-tile slice parameters).
+    pub fn add_array<T>(&mut self, kind: VABufferType, items: &mut [T]) -> Result<()> {
+        self.ids.push(self.gpu.buffer_elements(kind, items.as_mut_ptr().cast(), size_of::<T>(), items.len())?);
         Ok(())
     }
 
@@ -64,14 +81,25 @@ impl Drop for Buffers<'_> {
     }
 }
 
-/// The surface format a profile decodes into.
-fn ten_bit(profile: VAProfile) -> bool {
-    profile == VAProfileVP9Profile2
-}
-
 impl Gpu {
     pub fn open() -> Result<Gpu> {
-        Ok(Gpu { display: Display::open()?, session: None, retired: Vec::new() })
+        Ok(Gpu { display: Display::open()?, session: None, retired: Vec::new(), leases: Vec::new(), spares: 0 })
+    }
+
+    /// Whether this libva can export surfaces as DMA-BUF (`vaExportSurfaceHandle`, libva 2.1).
+    pub fn can_export(&self) -> bool {
+        self.display.va.vaExportSurfaceHandle.is_some()
+    }
+
+    /// Pictures are to be exported (`export`): sessions made from now on get spare surfaces for
+    /// the ones the app holds.
+    pub fn set_exporting(&mut self) {
+        self.spares = EXPORT_SPARES;
+    }
+
+    /// Whether the app still holds this surface's picture.
+    fn leased(&self, surface: VASurfaceID) -> bool {
+        self.leases.iter().any(|(s, lease)| *s == surface && lease.strong_count() > 0)
     }
 
     /// Makes the session `key` asks for, unless that's the one there. True if it's new: no
@@ -90,9 +118,10 @@ impl Gpu {
             self.retired.push(old);
         }
         self.release(held);
-        let (profile, w, h, count) = key;
+        let (profile, w, h, count, deep) = key;
+        let count = count + self.spares;
         let (va, dpy) = (self.display.va, self.display.dpy);
-        let format = if ten_bit(profile) { VA_RT_FORMAT_YUV420_10 } else { VA_RT_FORMAT_YUV420 };
+        let format = if deep { VA_RT_FORMAT_YUV420_10 } else { VA_RT_FORMAT_YUV420 };
         let mut config = VA_INVALID_ID;
         let mut attribs = [VAConfigAttrib { type_: VAConfigAttribRTFormat, value: format }];
         self.display.check(unsafe { (va.vaCreateConfig)(dpy, profile, VAEntrypointVLD, attribs.as_mut_ptr(), 1, &mut config) }, "config")?;
@@ -118,7 +147,7 @@ impl Gpu {
             }
             return Err(e);
         }
-        self.session = Some(Session { config, context, pool: Pool { surfaces, size, ten_bit: ten_bit(profile) }, key, limits });
+        self.session = Some(Session { config, context, pool: Pool { surfaces, size, ten_bit: deep }, key, limits });
         Ok(true)
     }
 
@@ -194,7 +223,9 @@ impl Gpu {
 
     /// Destroys the earlier sessions' surfaces that `held` no longer claims, pool by pool.
     pub fn release(&mut self, held: impl Fn(VASurfaceID) -> bool) {
-        let (keep, done): (Vec<Pool>, Vec<Pool>) = std::mem::take(&mut self.retired).into_iter().partition(|p| p.surfaces.iter().any(|s| held(*s)));
+        self.leases.retain(|(_, lease)| lease.strong_count() > 0);
+        let leased: Vec<VASurfaceID> = self.leases.iter().map(|(s, _)| *s).collect();
+        let (keep, done): (Vec<Pool>, Vec<Pool>) = std::mem::take(&mut self.retired).into_iter().partition(|p| p.surfaces.iter().any(|s| held(*s) || leased.contains(s)));
         self.retired = keep;
         for pool in done {
             self.destroy(pool);
@@ -207,7 +238,55 @@ impl Gpu {
 
     /// A surface `held` doesn't claim.
     pub fn free_surface(&self, held: impl Fn(VASurfaceID) -> bool) -> Option<VASurfaceID> {
-        self.session.as_ref()?.pool.surfaces.iter().copied().find(|s| !held(*s))
+        self.session.as_ref()?.pool.surfaces.iter().copied().find(|s| !held(*s) && !self.leased(*s))
+    }
+
+    /// A decoded surface's picture for the app: exported as DMA-BUF when `export` and the picture
+    /// starts at the surface's corner, else copied off the GPU as I420 (`read`).
+    pub fn output(&mut self, surface: VASurfaceID, crop: (u32, u32, u32, u32), color: ColorInfo, pts: Duration, ten_bit: bool, export: bool) -> Result<crate::decode::DecodedFrame> {
+        if export && crop.0 == 0 && crop.1 == 0 {
+            return self.export(surface, (crop.2, crop.3), color, pts).map(crate::decode::DecodedFrame::DmaBuf);
+        }
+        self.read(surface, crop, color, pts, ten_bit).map(crate::decode::DecodedFrame::Yuv)
+    }
+
+    /// A surface's picture as DMA-BUF file descriptors, one composed layer (NV12 or P010). The
+    /// surface isn't decoded into again until the frame and its clones are dropped.
+    pub fn export(&mut self, surface: VASurfaceID, (width, height): (u32, u32), color: ColorInfo, pts: Duration) -> Result<crate::dmabuf::DmaBufFrame> {
+        let (va, dpy) = (self.display.va, self.display.dpy);
+        let export = va.vaExportSurfaceHandle.ok_or(Error::Unsupported("DMA-BUF export (libva older than 2.1)"))?;
+        self.display.check(unsafe { (va.vaSyncSurface)(dpy, surface) }, "sync")?;
+        // One layer of the whole picture (Mesa); else a layer per plane (NVIDIA's driver exports
+        // only that way), the same memory either way: luma, then interleaved chroma.
+        let mut d = VADRMPRIMESurfaceDescriptor::default();
+        let mut call = |layers: u32| unsafe { export(dpy, surface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, VA_EXPORT_SURFACE_READ_ONLY | layers, (&raw mut d).cast()) };
+        let mut status = call(VA_EXPORT_SURFACE_COMPOSED_LAYERS);
+        if status != VA_STATUS_SUCCESS as i32 {
+            status = call(VA_EXPORT_SURFACE_SEPARATE_LAYERS);
+        }
+        self.display.check(status, "export")?;
+        // SAFETY: each fd is a new one libva opened for us; owning them closes them on every path.
+        let fds: Vec<OwnedFd> = d.objects[..(d.num_objects as usize).min(4)].iter().map(|o| unsafe { OwnedFd::from_raw_fd(o.fd) }).collect();
+        let layers = &d.layers[..(d.num_layers as usize).min(4)];
+        let planes: Vec<crate::dmabuf::DmaBufPlane> = layers
+            .iter()
+            .flat_map(|l| (0..(l.num_planes as usize).min(4)).map(move |i| crate::dmabuf::DmaBufPlane { object: l.object_index[i] as usize, offset: l.offset[i], pitch: l.pitch[i] }))
+            .collect();
+        let drm_format = match layers {
+            [one] => one.drm_format,
+            // R8 + GR88 is NV12's memory; R16 + GR1616 is P010's.
+            [luma, _] if luma.drm_format == u32::from_le_bytes(*b"R8  ") => crate::dmabuf::fourcc::NV12,
+            [luma, _] if luma.drm_format == u32::from_le_bytes(*b"R16 ") => crate::dmabuf::fourcc::P010,
+            _ => return Err(Error::Decode(format!("VA-API: export gave {} layers of an unknown layout", layers.len()))),
+        };
+        if planes.len() != 2 || planes.iter().any(|p| p.object >= fds.len()) {
+            return Err(Error::Decode(format!("VA-API: export gave {} planes, not luma and chroma", planes.len())));
+        }
+        let objects = fds.into_iter().zip(&d.objects).map(|(fd, o)| (fd, o.size, o.drm_format_modifier)).collect();
+        let lease = Arc::new(());
+        self.leases.retain(|(_, l)| l.strong_count() > 0);
+        self.leases.push((surface, Arc::downgrade(&lease)));
+        Ok(crate::dmabuf::DmaBufFrame::new(width, height, drm_format, objects, planes, color, pts, Box::new(lease)))
     }
 
     pub fn buffers(&self) -> Buffers<'_> {
@@ -215,9 +294,13 @@ impl Gpu {
     }
 
     fn buffer_bytes(&self, kind: VABufferType, data: *mut core::ffi::c_void, size: usize) -> Result<VABufferID> {
+        self.buffer_elements(kind, data, size, 1)
+    }
+
+    fn buffer_elements(&self, kind: VABufferType, data: *mut core::ffi::c_void, size: usize, count: usize) -> Result<VABufferID> {
         let context = self.current()?.context;
         let mut id = VA_INVALID_ID;
-        self.display.check(unsafe { (self.display.va.vaCreateBuffer)(self.display.dpy, context, kind, size as u32, 1, data, &mut id) }, "buffer")?;
+        self.display.check(unsafe { (self.display.va.vaCreateBuffer)(self.display.dpy, context, kind, size as u32, count as u32, data, &mut id) }, "buffer")?;
         Ok(id)
     }
 

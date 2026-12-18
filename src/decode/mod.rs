@@ -126,7 +126,9 @@ pub fn chroma_size(layout: PixelLayout, width: u32, height: u32) -> (u32, u32) {
     }
 }
 
+/// More variants may come in later releases (new kinds of frame), so a `match` needs a `_` arm.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum DecodedFrame {
     Yuv(YuvFrame),
     /// Already converted on the GPU: tightly packed SDR BGRA (tone mapped when the source is HDR),
@@ -135,6 +137,9 @@ pub enum DecodedFrame {
     /// macOS: VideoToolbox's own pixel buffer, kept for zero-copy drawing (SDR only).
     #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
     Native(crate::apple::NativeFrame),
+    /// Linux: the GPU's picture exported as DMA-BUF (only when `OutputPrefs::dmabuf` asks).
+    #[cfg(target_os = "linux")]
+    DmaBuf(crate::dmabuf::DmaBufFrame),
 }
 
 impl DecodedFrame {
@@ -144,6 +149,8 @@ impl DecodedFrame {
             DecodedFrame::Bgra { pts, .. } => *pts,
             #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
             DecodedFrame::Native(f) => f.pts,
+            #[cfg(target_os = "linux")]
+            DecodedFrame::DmaBuf(f) => f.pts(),
         }
     }
 }

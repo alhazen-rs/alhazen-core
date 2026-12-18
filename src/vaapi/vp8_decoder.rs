@@ -56,18 +56,24 @@ pub struct Vp8Decoder {
     state: State,
     refs: Option<References>,
     frames: VecDeque<DecodedFrame>,
+    /// Pictures go to the app as DMA-BUF (`OutputPrefs::dmabuf`).
+    export: bool,
 }
 
 // SAFETY: the display and every id belong to this decoder alone, used from one thread at a time.
 unsafe impl Send for Vp8Decoder {}
 
 impl Vp8Decoder {
-    pub fn new() -> Result<Self> {
-        let gpu = Gpu::open()?;
+    pub fn new(dmabuf: bool) -> Result<Self> {
+        let mut gpu = Gpu::open()?;
+        let export = dmabuf && gpu.can_export();
+        if export {
+            gpu.set_exporting();
+        }
         if !gpu.display.decode_profiles().contains(&VAProfileVP8Version0_3) {
             return Err(Error::Unsupported("VP8 on this GPU"));
         }
-        Ok(Vp8Decoder { gpu, state: State::default(), refs: None, frames: VecDeque::new() })
+        Ok(Vp8Decoder { gpu, state: State::default(), refs: None, frames: VecDeque::new(), export })
     }
 
     fn decode(&mut self, data: &[u8], pts: Duration) -> Result<()> {
@@ -78,7 +84,7 @@ impl Vp8Decoder {
         let h = vp8::parse(data, &mut self.state)?;
         let (w, ht) = (self.state.width, self.state.height);
         // Three references, the picture being decoded, and one spare.
-        if self.gpu.session((VAProfileVP8Version0_3, w.next_multiple_of(16), ht.next_multiple_of(16), 5))? {
+        if self.gpu.session((VAProfileVP8Version0_3, w.next_multiple_of(16), ht.next_multiple_of(16), 5, false))? {
             self.refs = None;
         }
         let refs = self.refs;
@@ -96,8 +102,8 @@ impl Vp8Decoder {
 
         if h.show {
             // VP8 is always BT.601 studio range (RFC 6386 9.2).
-            let frame = self.gpu.read(surface, (0, 0, w, ht), ColorInfo::sdr(ColorMatrix::Bt601, false), pts, false)?;
-            self.frames.push_back(DecodedFrame::Yuv(frame));
+            let frame = self.gpu.output(surface, (0, 0, w, ht), ColorInfo::sdr(ColorMatrix::Bt601, false), pts, false, self.export)?;
+            self.frames.push_back(frame);
         }
         // A keyframe goes into all three.
         let before = refs.unwrap_or(References { last: surface, golden: surface, alt: surface });

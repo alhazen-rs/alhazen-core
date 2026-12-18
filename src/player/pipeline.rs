@@ -634,6 +634,15 @@ impl DecodeLoop {
                 Ok(f) => f,
                 Err(e) => return self.on_decode_error(shared, e),
             },
+            #[cfg(target_os = "linux")]
+            DecodedFrame::DmaBuf(d) if shared.frame_formats.contains(&FrameFormat::DmaBuf) => {
+                *shared.hdr.lock().unwrap() = d.color().transfer;
+                shared.set_conversion("zero-copy");
+                return self.queue(shared, VideoFrame::DmaBuf(d), start);
+            }
+            // Decoders export only when `OutputPrefs::dmabuf` asks, which follows the app's formats.
+            #[cfg(target_os = "linux")]
+            DecodedFrame::DmaBuf(_) => return self.on_decode_error(shared, Error::Decode("a DMA-BUF picture the app didn't ask for".into())),
             DecodedFrame::Yuv(f) => f,
         };
         *shared.hdr.lock().unwrap() = f.color.transfer;

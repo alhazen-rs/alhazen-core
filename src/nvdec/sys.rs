@@ -270,6 +270,11 @@ zeroable!(
     CUVIDPARSERDISPINFO, CUDA_MEMCPY2D
 );
 
+/// `cuda.h`: whether the device can export memory as DMA-BUF (`CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED`).
+pub const CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED: c_int = 124;
+/// `cuda.h`: `CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD`.
+pub const CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD: c_int = 1;
+
 /// The functions we call, resolved once from the driver's libraries.
 pub struct Api {
     pub cuInit: unsafe extern "C" fn(c_uint) -> CUresult,
@@ -310,6 +315,9 @@ pub struct Api {
         unsafe extern "C" fn(CUvideodecoder, c_int, *mut c_ulonglong, *mut c_uint, *mut CUVIDPROCPARAMS) -> CUresult,
     pub cuvidUnmapVideoFrame64: unsafe extern "C" fn(CUvideodecoder, c_ulonglong) -> CUresult,
     pub cuvidDestroyDecoder: unsafe extern "C" fn(CUvideodecoder) -> CUresult,
+    /// CUDA 11.7 and later; `None` before (no DMA-BUF pictures then).
+    pub cuDeviceGetAttribute: Option<unsafe extern "C" fn(*mut c_int, c_int, CUdevice) -> CUresult>,
+    pub cuMemGetHandleForAddressRange: Option<unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, c_int, u64) -> CUresult>,
     /// Keeps the libraries loaded for as long as the function pointers above exist (forever).
     _libs: (libloading::Library, libloading::Library),
 }
@@ -363,6 +371,8 @@ impl Api {
                 cuvidMapVideoFrame64: sym!(cuvid, "cuvidMapVideoFrame64"),
                 cuvidUnmapVideoFrame64: sym!(cuvid, "cuvidUnmapVideoFrame64"),
                 cuvidDestroyDecoder: sym!(cuvid, "cuvidDestroyDecoder"),
+                cuDeviceGetAttribute: cuda.get(b"cuDeviceGetAttribute\0").ok().map(|f| *f),
+                cuMemGetHandleForAddressRange: cuda.get(b"cuMemGetHandleForAddressRange\0").ok().map(|f| *f),
                 _libs: (cuda, cuvid),
             })
         }

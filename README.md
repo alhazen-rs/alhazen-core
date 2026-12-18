@@ -36,14 +36,14 @@ if let Some(frame) = player.current_frame() { /* draw it */ }
 - **Apple's decoders on macOS:** H.264 and HEVC (8- and 10-bit) on the GPU through
   VideoToolbox, plus AV1, VP9 and ProRes on Macs with hardware for them; ALAC, AC-3, E-AC-3 and
   xHE-AAC through AudioToolbox. Nothing to install (Apple Silicon, macOS 12 or later).
-- **AMD and Intel GPUs on Linux:** H.264 (8-bit 4:2:0, progressive and MBAFF), VP9 (8- and
-  10-bit 4:2:0) and VP8 decode on the GPU through VA-API, libva loaded at runtime. VA-API leaves
+- **AMD and Intel GPUs on Linux:** H.264 (8-bit 4:2:0, progressive and MBAFF), HEVC (Main and
+  Main 10), AV1 (profile 0, 8- and 10-bit; not fully tested on AMD or Intel hardware yet), VP9 (8- and 10-bit
+  4:2:0) and VP8 decode on the GPU through VA-API, libva loaded at runtime. VA-API leaves
   the stream's headers, picture order and references to the application; ours are checked
   picture by picture against a software decoder, and against what ffmpeg sends the driver.
   VP9 streams that change size between keyframes (resizing, SVC) stay on the GPU; a picture
   the GPU can't take hands the rest of the stream to the CPU from the last keyframe. On an
   AMD Vega GPU, every libvpx resize and SVC conformance stream decodes frame for frame.
-  HEVC and AV1 next.
 - **NVIDIA GPUs on Linux:** H.264, HEVC, VP8, VP9 and AV1 (8- and 10-bit) decode on the GPU
   through NVDEC, scaled to your display size on the GPU. Loaded from the driver at runtime:
   nothing to install or build.
@@ -81,7 +81,7 @@ if let Some(frame) = player.current_frame() { /* draw it */ }
 
 ```toml
 [dependencies]
-alhazen-core = "0.8"
+alhazen-core = "0.9"
 
 # Decoding unoptimized is many times slower than real time: optimize the decoders even in
 # debug builds.
@@ -148,6 +148,10 @@ preferred first; `Bgra` is always the fallback:
 | `Yuv` | `VideoFrame::Yuv`, 8-bit planes + `ColorInfo` | Your own YUV shader |
 | `Yuv10` | `VideoFrame::Yuv`, 10-bit planes + HDR metadata (primaries, PQ/HLG, mastering, MaxCLL) | HDR-capable renderers |
 | `Native` (macOS) | `VideoFrame::Native`, VideoToolbox's IOSurface-backed pixel buffer | Zero-copy drawing (Metal, GPUI's `paint_surface`) |
+| `DmaBuf` (Linux) | `VideoFrame::DmaBuf`, the GPU's picture as DMA-BUF file descriptors (NV12, or P010 for 10-bit) with DRM modifier, planes and colour description | Zero-copy drawing (EGL, Vulkan, Wayland). VA-API (AMD, Intel) exports; NVDEC exports only where CUDA reports DMA-BUF support (`CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED`, which an RTX 4060 on driver 620.85 doesn't); everywhere else the next format listed is used |
+
+A `DmaBuf` frame keeps its GPU picture from being decoded into again until it and its clones
+are dropped, so hold only the few frames you draw (the decoder keeps eight spares).
 
 `stats().conversion` says how frames are made ready (`gpu`, `cpu`, `cpu (fallback)`,
 `zero-copy`) and `stats().hdr` the source's transfer function.
@@ -253,12 +257,12 @@ if let Some(m) = player.metadata() {
 
 | Codec | Pure Rust (all platforms) | Windows (Media Foundation) | macOS (VideoToolbox) | Linux, NVIDIA (NVDEC) | Linux, AMD/Intel (VA-API) | User's ffmpeg |
 |---|---|---|---|---|---|---|
-| AV1 | ✅ rav1d | ✅ GPU¹ | ✅ GPU¹ ³ | ✅ GPU¹ | | ✅ |
+| AV1 | ✅ rav1d | ✅ GPU¹ | ✅ GPU¹ ³ | ✅ GPU¹ | ✅ GPU¹ ⁶ | ✅ |
 | VP9 | ✅ vp9-mt, multi-threaded | ✅ GPU¹ | ✅ GPU¹ ³ | ✅ GPU¹ | ✅ GPU¹ | ✅ |
 | VP8 | ✅ oximedia-codec | | | ✅ GPU¹ | ✅ GPU¹ (Intel) | ✅ |
 | Apple ProRes (422, 4444, interlaced) | ✅ oxideav-prores | | ✅ GPU¹ ³ | | | ✅ |
 | H.264 / AVC | | ✅ GPU or software | ✅ GPU | ✅ GPU | ✅ GPU⁴ | ✅ |
-| H.265 / HEVC | | ✅ GPU² | ✅ GPU | ✅ GPU | | ✅ |
+| H.265 / HEVC | | ✅ GPU² | ✅ GPU | ✅ GPU | ✅ GPU⁵ | ✅ |
 | MJPEG, MPEG-4 Part 2, others | | | | | | ✅ |
 
 ¹ Used when the GPU decodes it and `prefer_hardware` is on (the default); otherwise the pure-Rust
@@ -267,6 +271,8 @@ decoder is used.
 ³ On Macs that decode it in hardware (AV1: M3 and newer; ProRes: M1 Pro/Max/Ultra and newer);
 elsewhere the pure-Rust decoder is used.
 ⁴ 8-bit 4:2:0, progressive or MBAFF; field pictures and FMO go to the next backend.
+⁵ Main and Main 10 (4:2:0, 8- and 10-bit); range extensions, screen content and level 8.5 streams go to the next backend.
+⁶ Profile 0 (4:2:0, 8- and 10-bit) on GPUs that decode AV1 (AMD RDNA 2 and newer, Intel Xe and newer). Not fully tested on those GPUs yet.
 
 8- and 10-bit video is supported. Frames are delivered as 8-bit BGRA, converted with the
 stream's BT.601/BT.709 matrix and range.
@@ -300,7 +306,7 @@ Each stream is offered to the backends in priority order; the first that claims 
 | `media-foundation` | Windows | H.264/HEVC/audio whenever Windows has a decoder. VP9/AV1 only with a GPU decoder (Windows' software ones are no faster than ours). |
 | `videotoolbox` | macOS | H.264/HEVC always; AV1/VP9/ProRes only with a hardware decoder. Audio only where the pure-Rust decoders have none (ALAC, AC-3, E-AC-3, xHE-AAC). |
 | `nvdec` | Linux, NVIDIA | Video the GPU decodes at the stream's size. VP8/VP9/AV1 only with `prefer_hardware` (otherwise after `native`). |
-| `vaapi` | Linux, AMD/Intel | H.264 (8-bit 4:2:0, frames), VP9 (8- and 10-bit 4:2:0) and VP8 the GPU decodes, at sizes its driver takes. NVIDIA's VA-API driver is left to `nvdec`. |
+| `vaapi` | Linux, AMD/Intel | H.264 (8-bit 4:2:0, frames), HEVC (Main, Main 10), AV1 (profile 0), VP9 (8- and 10-bit 4:2:0) and VP8 the GPU decodes, at sizes its driver takes. NVIDIA's VA-API driver is left to `nvdec`. |
 | `native` | all | The pure-Rust decoders. |
 | `ffmpeg-cli` | all | Whatever the user's `ffmpeg -decoders` lists. GPU decoding with `-hwaccel auto`. |
 

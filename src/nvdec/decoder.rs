@@ -8,6 +8,7 @@ use std::time::Duration;
 use super::device::{self, Device, check};
 use super::size::target_size;
 use super::sys::*;
+use super::export::Exporter;
 use super::kernel::{Converter, Source};
 use crate::color::{ColorInfo, StreamColor};
 use crate::decode::{ColorMatrix, DecodedFrame, PixelLayout, VideoDecoder, YuvFrame, chroma_size};
@@ -69,6 +70,8 @@ struct Inner {
     gpu_failed: bool,
     /// Primaries, transfer and HDR metadata the stream signals (for the kernel's tone mapping).
     stream_color: StreamColor,
+    /// Pictures go to the app as DMA-BUF (`OutputPrefs::dmabuf`, where CUDA can export).
+    exporter: Option<Exporter>,
 }
 
 pub struct NvdecVideoDecoder {
@@ -122,6 +125,7 @@ impl NvdecVideoDecoder {
             converter: None,
             gpu_failed: false,
             stream_color: StreamColor::of(stream),
+            exporter: (prefs.dmabuf && device::dmabuf()).then(Exporter::default),
         }));
         Ok(Self {
             inner,
@@ -302,6 +306,9 @@ impl Drop for NvdecVideoDecoder {
             self.destroy_parser();
             let inner = self.inner();
             inner.converter = None; // frees its CUDA memory while the context is current
+            if let Some(exporter) = inner.exporter.as_mut() {
+                exporter.release(dev.api());
+            }
             inner.destroy_decoder();
             if !inner.host.ptr.is_null() {
                 // SAFETY: allocated by `cuMemAllocHost`, freed once.
@@ -426,6 +433,24 @@ impl Inner {
             "map frame",
         )?;
         let pts = Duration::from_nanos(disp.timestamp.max(0) as u64);
+        if self.exporter.is_some() {
+            let mut color = ColorInfo::sdr(s.matrix.unwrap_or_else(|| ColorMatrix::guess_for_height(s.target.1)), s.full_range);
+            color.apply_stream(&self.stream_color);
+            let exporter = self.exporter.as_mut().expect("checked above");
+            match exporter.export(api, dptr, pitch as usize, s.target, s.bit_depth > 8, color, pts) {
+                Ok(frame) => {
+                    // SAFETY: unmaps the frame mapped above.
+                    unsafe { (api.cuvidUnmapVideoFrame64)(decoder, dptr) };
+                    self.frames.push_back(DecodedFrame::DmaBuf(frame));
+                    return Ok(());
+                }
+                Err(e) => {
+                    log::warn!("NVDEC: DMA-BUF export failed ({e}); copying pictures out from now on");
+                    exporter.release(api);
+                    self.exporter = None;
+                }
+            }
+        }
         if self.gpu_active() {
             match self.convert_on_gpu(dptr, pitch as usize, &s, pts) {
                 Ok(frame) => {
