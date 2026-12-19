@@ -190,6 +190,9 @@ pub(crate) struct Shared {
     /// Generation in which each stream reached its end and drained (u64::MAX = not yet).
     pub video_done: AtomicU64,
     pub audio_done: AtomicU64,
+    /// The demuxer is waiting for room in the video decoder's queue (it can't read further, so
+    /// audio gets no packets until video moves on).
+    pub demux_blocked: AtomicBool,
     /// Generation for which `Ended` was announced (so it is announced once).
     pub ended_generation: AtomicU64,
     /// To the demux thread (seeks).
@@ -530,6 +533,7 @@ impl Player {
             volume,
             video_done: AtomicU64::new(u64::MAX),
             audio_done: AtomicU64::new(u64::MAX),
+            demux_blocked: AtomicBool::new(false),
             ended_generation: AtomicU64::new(u64::MAX),
             commands: cmd_tx,
             seekable,
@@ -733,7 +737,7 @@ impl Player {
             Diag::show(&d.demux, &["start", "reading", "sending audio", "sending video", "at end"]),
             d.audio_queued.load(Ordering::Relaxed),
             d.video_queued.load(Ordering::Relaxed),
-            Diag::show(&d.audio, &["start", "waiting for packets", "decoding", "pushing", "draining at end"]),
+            Diag::show(&d.audio, &["start", "waiting for packets", "decoding", "pushing", "draining at end", "playing silence (no audio here)"]),
             Diag::show(&d.video, &["start", "waiting for packets", "decoding", "queueing", "draining at end"]),
         );
         format!(

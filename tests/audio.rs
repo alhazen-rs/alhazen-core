@@ -241,6 +241,29 @@ fn video_keeps_playing_after_a_shorter_audio_track_ends() {
 }
 
 #[test]
+fn video_keeps_playing_when_audio_ends_long_before_it() {
+    // 6 s of video, 1 s of audio: more video than the packet queue holds, so the demuxer can't
+    // reach the end of the file (where audio would hand the clock over) until video plays on.
+    // The audio thread fills the gap with silence instead of waiting (yukimemi, PR #8).
+    let (player, null) = open("av1_6s_short_audio.webm");
+    player.play();
+    let mut last = Duration::ZERO;
+    let mut tail = Vec::new();
+    until("end of playback", 20, || {
+        let s = play_ms(&null, 10);
+        if player.position() > Duration::from_millis(1500) {
+            tail.extend(s);
+        }
+        if let Some(f) = player.current_frame() {
+            last = last.max(f.pts());
+        }
+        (player.state() == PlayerState::Ended).then_some(())
+    });
+    assert!(last >= Duration::from_millis(5900), "video stopped at {last:?}");
+    assert!(peak(&tail) < 0.001, "after the audio track ends only silence plays");
+}
+
+#[test]
 fn device_loss_warns_disables_audio_and_still_ends() {
     let (player, null) = open("av1_with_audio.webm");
     let events = player.events();

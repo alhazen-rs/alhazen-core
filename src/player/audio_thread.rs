@@ -16,6 +16,8 @@ const POLL: Duration = Duration::from_millis(50);
 const MAX_DECODE_ERRORS: u32 = 3;
 /// Timestamp differences below this are container rounding, not gaps or overlaps.
 const TOLERANCE: Duration = Duration::from_millis(4);
+/// Silence played at a time while audio has none to give (see `AudioLoop::fill_gap`).
+const GAP_STEP: Duration = Duration::from_millis(100);
 
 /// How a decoded buffer lines up with where the audio timeline expects the next sample.
 #[derive(Debug, PartialEq, Eq)]
@@ -108,7 +110,7 @@ impl AudioLoop {
                 // them even when no packet comes (demuxing paused by video back-pressure), or the
                 // audio clock, and with it the video, would wait for audio that is already decoded.
                 Err(RecvTimeoutError::Timeout) => {
-                    if !self.drain(shared) {
+                    if !self.drain(shared) || !self.fill_gap(shared) {
                         return;
                     }
                     continue;
@@ -296,6 +298,29 @@ impl AudioLoop {
     /// Audio-only media: the first audio of a generation is what playback waits for.
     fn mark_ready(&self, shared: &Shared) {
         shared.frame_ready(self.generation);
+    }
+
+    /// Audio has run dry while the demuxer waits on video: the audio track ended early, or has a
+    /// gap longer than the video queue covers. The clock follows audio and video follows the
+    /// clock, so nothing would move again: the demuxer can't reach the next audio packet (or the
+    /// end of the file) until video plays on. Silence keeps time going; audio that turns up
+    /// later lines up against `expected` as usual, and at the end of the file `on_eof` hands
+    /// the clock to wall time. Returns `false` only on shutdown or device loss.
+    fn fill_gap(&mut self, shared: &Shared) -> bool {
+        let ch = self.out.channels.max(1) as usize;
+        let queued = (self.producer.buffer().capacity() - self.producer.slots()) / ch;
+        let starving = shared.has_video
+            && shared.demux_blocked.load(Ordering::SeqCst)
+            && !self.out.paused.load(Ordering::Relaxed)
+            && shared.generation.load(Ordering::SeqCst) == self.generation
+            && queued < self.out.rate as usize / 20;
+        if !starving {
+            return true;
+        }
+        crate::player::Diag::set(&shared.diag.audio, 5, self.expected);
+        let frames = (self.out.rate as u64 * GAP_STEP.as_millis() as u64 / 1000) as usize;
+        self.expected += GAP_STEP;
+        self.push_stretched(shared, &vec![0.0; frames * ch])
     }
 
     /// Waits until the device has played everything queued, then reports the stream finished.

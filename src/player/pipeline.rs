@@ -270,7 +270,13 @@ enum SendOutcome {
 }
 
 /// Sends with back-pressure, giving up on the message if a new command arrives meanwhile.
-fn send(shared: &Shared, tx: &Sender<Msg>, commands: &Receiver<Command>, mut msg: Msg) -> SendOutcome {
+fn send(shared: &Shared, tx: &Sender<Msg>, commands: &Receiver<Command>, msg: Msg) -> SendOutcome {
+    let outcome = send_waiting(shared, tx, commands, msg);
+    shared.demux_blocked.store(false, Ordering::SeqCst);
+    outcome
+}
+
+fn send_waiting(shared: &Shared, tx: &Sender<Msg>, commands: &Receiver<Command>, mut msg: Msg) -> SendOutcome {
     loop {
         if shared.shutdown.load(Ordering::SeqCst) {
             return SendOutcome::Shutdown;
@@ -278,6 +284,9 @@ fn send(shared: &Shared, tx: &Sender<Msg>, commands: &Receiver<Command>, mut msg
         match tx.send_timeout(msg, POLL) {
             Ok(()) => return SendOutcome::Sent,
             Err(SendTimeoutError::Timeout(m)) => {
+                // With video, only the video queue is bounded: this is video back-pressure,
+                // which the audio thread watches for (see `AudioLoop::fill_gap`).
+                shared.demux_blocked.store(true, Ordering::SeqCst);
                 if !commands.is_empty() {
                     return SendOutcome::Superseded;
                 }
@@ -842,6 +851,7 @@ mod tests {
             volume: Arc::new(crate::audio::Volume::default()),
             video_done: AtomicU64::new(u64::MAX),
             audio_done: AtomicU64::new(u64::MAX),
+            demux_blocked: AtomicBool::new(false),
             ended_generation: AtomicU64::new(u64::MAX),
             commands: crossbeam_channel::unbounded().0,
             seekable: true,
