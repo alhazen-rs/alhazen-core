@@ -75,6 +75,30 @@ fn video_follows_the_audio_clock() {
 }
 
 #[test]
+fn application_can_finish_video_without_a_running_audio_device() {
+    let (player, null) = open("av1_with_audio.webm");
+    player.play();
+    let position = until("audible playback", 10, || {
+        let audible = peak(&play_ms(&null, 20)) > 0.02;
+        let _ = player.current_frame();
+        let pos = player.position();
+        (audible && pos >= Duration::from_millis(150)).then_some(pos)
+    });
+    // Stop pulling samples, as if the app's device stopped producing callbacks.
+    player.disable_audio();
+    assert!(!player.has_audio());
+    assert!(player.position() >= position);
+    let frame = until("video advancing without audio", 5, || {
+        player.current_frame().filter(|f| f.pts() > position + Duration::from_millis(200))
+    });
+    until("end of playback", 5, || {
+        let _ = player.current_frame();
+        (player.state() == PlayerState::Ended).then_some(())
+    });
+    assert!(player.current_frame().unwrap().pts() > frame.pts());
+}
+
+#[test]
 fn surround_opus_is_downmixed_to_stereo() {
     // 5.1 with a tone on the centre only: in stereo the centre goes equally to left and right.
     let (player, null) = open("opus_51_center.webm");

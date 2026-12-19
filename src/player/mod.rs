@@ -779,6 +779,15 @@ impl Player {
         self.shared.audio_active.load(Ordering::SeqCst)
     }
 
+    /// Stops audio for the remainder of this player's lifetime.
+    ///
+    /// Video continues on a wall clock from the current playback position. Unlike
+    /// muting, this lets an application recover from audio that cannot advance the
+    /// playback clock. To enable audio again, open a new player.
+    pub fn disable_audio(&self) {
+        self.shared.disable_audio("requested by the application");
+    }
+
     /// 0.0..=1.0 (clamped). Applied instantly.
     pub fn set_volume(&self, volume: f32) {
         self.shared.volume.set(volume);
