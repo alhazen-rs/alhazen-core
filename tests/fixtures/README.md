@@ -46,6 +46,12 @@ ffmpeg -v error -y -f lavfi -t 2 -i testsrc2=size=320x240:rate=30 -f lavfi -t 1 
   (`ffprobe -select_streams a:0 -show_entries frame=pts_time,nb_samples`): Opus 0.000/648, 0.014/960, 0.034/960, 0.054/960;
   Vorbis 0.000/576, 0.013/1024, 0.036/1024, 0.060/1024 (presentation time = Matroska block time − CodecDelay)
 - `av1_short_audio.webm`: 2 s of video but only 1 s of audio
+- `av1_6s_short_audio.webm`: 6 s of video but only 1 s of audio, more video than the player's
+  packet queue holds (from PR #8 by yukimemi):
+
+  ```sh
+  ffmpeg -v error -y -f lavfi -t 6 -i testsrc2=size=128x72:rate=30 -f lavfi -t 1 -i sine=frequency=440:sample_rate=48000 -pix_fmt yuv420p -c:v libsvtav1 -preset 10 -g 30 -crf 45 -c:a libopus -b:a 32k av1_6s_short_audio.webm
+  ```
 - Note for zsh: write filter strings literally (or `${VAR}`); `$VAR:s…` is a zsh modifier
 
 ## Lacing fixtures

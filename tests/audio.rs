@@ -241,6 +241,41 @@ fn video_keeps_playing_after_a_shorter_audio_track_ends() {
 }
 
 #[test]
+fn video_keeps_playing_when_audio_ends_long_before_it() {
+    // 6 s of video, 1 s of audio: more video than the packet queue holds, so the demuxer can't
+    // reach the end of the file (where audio would hand the clock over) until video plays on.
+    // The audio thread fills the gap with silence instead of waiting (yukimemi, PR #8).
+    let (player, null) = open("av1_6s_short_audio.webm");
+    player.play();
+    let mut last = Duration::ZERO;
+    let mut tail = Vec::new();
+    let start = Instant::now();
+    let mut next_report = Duration::from_secs(2);
+    let mut pulled = 0u64;
+    while player.state() != PlayerState::Ended {
+        // A device plays in real time however long the thread sleeps (on CI's macOS runners a
+        // 10 ms sleep can take much longer): pull whatever real time says is due.
+        let due = start.elapsed().as_micros() as u64 * RATE as u64 / 1_000_000;
+        let s = null.pull((due - pulled) as usize);
+        pulled = due;
+        std::thread::sleep(Duration::from_millis(10));
+        if player.position() > Duration::from_millis(1500) {
+            tail.extend(s);
+        }
+        if let Some(f) = player.current_frame() {
+            last = last.max(f.pts());
+        }
+        if start.elapsed() > next_report {
+            eprintln!("{:?}: {}", start.elapsed(), player.debug_snapshot());
+            next_report += Duration::from_secs(2);
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "video stopped at {last:?}: {}", player.debug_snapshot());
+    }
+    assert!(last >= Duration::from_millis(5900), "video stopped at {last:?}");
+    assert!(peak(&tail) < 0.001, "after the audio track ends only silence plays");
+}
+
+#[test]
 fn device_loss_warns_disables_audio_and_still_ends() {
     let (player, null) = open("av1_with_audio.webm");
     let events = player.events();

@@ -16,6 +16,9 @@ const POLL: Duration = Duration::from_millis(50);
 const MAX_DECODE_ERRORS: u32 = 3;
 /// Timestamp differences below this are container rounding, not gaps or overlaps.
 const TOLERANCE: Duration = Duration::from_millis(4);
+/// While audio has none to give, silence keeps this much queued for the device (see
+/// `AudioLoop::fill_gap`): more than the thread's `POLL`, so the device never runs dry.
+const GAP_AHEAD: Duration = Duration::from_millis(200);
 
 /// How a decoded buffer lines up with where the audio timeline expects the next sample.
 #[derive(Debug, PartialEq, Eq)]
@@ -28,6 +31,10 @@ pub(super) enum Align {
     Drop(usize),
     /// Starts this many frames too late (a gap, or a skipped packet): play silence first.
     Silence(usize),
+}
+
+fn frames_in(d: Duration, rate: u32) -> usize {
+    (d.as_nanos() * rate as u128 / 1_000_000_000) as usize
 }
 
 fn frames_between(a: Duration, b: Duration, rate: u32) -> usize {
@@ -108,7 +115,7 @@ impl AudioLoop {
                 // them even when no packet comes (demuxing paused by video back-pressure), or the
                 // audio clock, and with it the video, would wait for audio that is already decoded.
                 Err(RecvTimeoutError::Timeout) => {
-                    if !self.drain(shared) {
+                    if !self.drain(shared) || !self.fill_gap(shared) {
                         return;
                     }
                     continue;
@@ -296,6 +303,29 @@ impl AudioLoop {
     /// Audio-only media: the first audio of a generation is what playback waits for.
     fn mark_ready(&self, shared: &Shared) {
         shared.frame_ready(self.generation);
+    }
+
+    /// Audio has run dry while the demuxer waits on video: the audio track ended early, or has a
+    /// gap longer than the video queue covers. The clock follows audio and video follows the
+    /// clock, so nothing would move again: the demuxer can't reach the next audio packet (or the
+    /// end of the file) until video plays on. Silence keeps time going; audio that turns up
+    /// later lines up against `expected` as usual, and at the end of the file `on_eof` hands
+    /// the clock to wall time. Returns `false` only on shutdown or device loss.
+    fn fill_gap(&mut self, shared: &Shared) -> bool {
+        let ch = self.out.channels.max(1) as usize;
+        let queued = (self.producer.buffer().capacity() - self.producer.slots()) / ch;
+        let starving = shared.has_video
+            && shared.demux_blocked.load(Ordering::SeqCst)
+            && !self.out.paused.load(Ordering::Relaxed)
+            && shared.generation.load(Ordering::SeqCst) == self.generation
+            && queued < frames_in(GAP_AHEAD / 2, self.out.rate);
+        if !starving {
+            return true;
+        }
+        crate::player::Diag::set(&shared.diag.audio, 5, self.expected);
+        let frames = frames_in(GAP_AHEAD, self.out.rate) - queued;
+        self.expected += Duration::from_nanos(frames as u64 * 1_000_000_000 / self.out.rate.max(1) as u64);
+        self.push_stretched(shared, &vec![0.0; frames * ch])
     }
 
     /// Waits until the device has played everything queued, then reports the stream finished.
