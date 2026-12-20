@@ -45,6 +45,10 @@ fn span(streams: &[StreamInfo], packets: &[(Packet, Option<StreamInfo>)], kind: 
 }
 
 struct Played {
+    /// Frames that reached the screen, or that the player dropped because they were late: every
+    /// frame decoded. The test thread only looks every few milliseconds, and on a slow machine
+    /// (CI's macOS runners) its sleeps can outlast a frame, so frames it happened to see would
+    /// measure the test, not the player.
     frames: usize,
     sizes: BTreeSet<(u32, u32)>,
     state: PlayerState,
@@ -71,7 +75,7 @@ fn play(url: &str, limit: Duration) -> Played {
         pulled = due;
         std::thread::sleep(Duration::from_millis(5));
     }
-    Played { frames, sizes, state: player.state() }
+    Played { frames: frames + player.stats().frames_dropped as usize, sizes, state: player.state() }
 }
 
 #[test]
