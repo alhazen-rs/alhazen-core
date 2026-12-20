@@ -251,8 +251,14 @@ fn video_keeps_playing_when_audio_ends_long_before_it() {
     let mut tail = Vec::new();
     let start = Instant::now();
     let mut next_report = Duration::from_secs(2);
+    let mut pulled = 0u64;
     while player.state() != PlayerState::Ended {
-        let s = play_ms(&null, 10);
+        // A device plays in real time however long the thread sleeps (on CI's macOS runners a
+        // 10 ms sleep can take much longer): pull whatever real time says is due.
+        let due = start.elapsed().as_micros() as u64 * RATE as u64 / 1_000_000;
+        let s = null.pull((due - pulled) as usize);
+        pulled = due;
+        std::thread::sleep(Duration::from_millis(10));
         if player.position() > Duration::from_millis(1500) {
             tail.extend(s);
         }
