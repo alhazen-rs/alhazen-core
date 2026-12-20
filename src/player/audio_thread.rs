@@ -16,8 +16,9 @@ const POLL: Duration = Duration::from_millis(50);
 const MAX_DECODE_ERRORS: u32 = 3;
 /// Timestamp differences below this are container rounding, not gaps or overlaps.
 const TOLERANCE: Duration = Duration::from_millis(4);
-/// Silence played at a time while audio has none to give (see `AudioLoop::fill_gap`).
-const GAP_STEP: Duration = Duration::from_millis(100);
+/// While audio has none to give, silence keeps this much queued for the device (see
+/// `AudioLoop::fill_gap`): more than the thread's `POLL`, so the device never runs dry.
+const GAP_AHEAD: Duration = Duration::from_millis(200);
 
 /// How a decoded buffer lines up with where the audio timeline expects the next sample.
 #[derive(Debug, PartialEq, Eq)]
@@ -30,6 +31,10 @@ pub(super) enum Align {
     Drop(usize),
     /// Starts this many frames too late (a gap, or a skipped packet): play silence first.
     Silence(usize),
+}
+
+fn frames_in(d: Duration, rate: u32) -> usize {
+    (d.as_nanos() * rate as u128 / 1_000_000_000) as usize
 }
 
 fn frames_between(a: Duration, b: Duration, rate: u32) -> usize {
@@ -313,13 +318,13 @@ impl AudioLoop {
             && shared.demux_blocked.load(Ordering::SeqCst)
             && !self.out.paused.load(Ordering::Relaxed)
             && shared.generation.load(Ordering::SeqCst) == self.generation
-            && queued < self.out.rate as usize / 20;
+            && queued < frames_in(GAP_AHEAD / 2, self.out.rate);
         if !starving {
             return true;
         }
         crate::player::Diag::set(&shared.diag.audio, 5, self.expected);
-        let frames = (self.out.rate as u64 * GAP_STEP.as_millis() as u64 / 1000) as usize;
-        self.expected += GAP_STEP;
+        let frames = frames_in(GAP_AHEAD, self.out.rate) - queued;
+        self.expected += Duration::from_nanos(frames as u64 * 1_000_000_000 / self.out.rate.max(1) as u64);
         self.push_stretched(shared, &vec![0.0; frames * ch])
     }
 

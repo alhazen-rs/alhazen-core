@@ -249,7 +249,9 @@ fn video_keeps_playing_when_audio_ends_long_before_it() {
     player.play();
     let mut last = Duration::ZERO;
     let mut tail = Vec::new();
-    until("end of playback", 20, || {
+    let start = Instant::now();
+    let mut next_report = Duration::from_secs(2);
+    while player.state() != PlayerState::Ended {
         let s = play_ms(&null, 10);
         if player.position() > Duration::from_millis(1500) {
             tail.extend(s);
@@ -257,8 +259,12 @@ fn video_keeps_playing_when_audio_ends_long_before_it() {
         if let Some(f) = player.current_frame() {
             last = last.max(f.pts());
         }
-        (player.state() == PlayerState::Ended).then_some(())
-    });
+        if start.elapsed() > next_report {
+            eprintln!("{:?}: {}", start.elapsed(), player.debug_snapshot());
+            next_report += Duration::from_secs(2);
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "video stopped at {last:?}: {}", player.debug_snapshot());
+    }
     assert!(last >= Duration::from_millis(5900), "video stopped at {last:?}");
     assert!(peak(&tail) < 0.001, "after the audio track ends only silence plays");
 }
