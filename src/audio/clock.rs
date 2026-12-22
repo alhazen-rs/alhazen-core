@@ -13,10 +13,15 @@ struct Base {
     epoch: u64,
     /// Running on wall time (audio failed or ran out).
     wall: bool,
+    /// Content heard so far in this epoch, as last reported (`CONTENT_ONE` units): time never
+    /// goes back.
+    heard: u128,
 }
 
 /// Time = base + content heard since `set` / rate, interpolated through the device buffer that is
 /// playing (from the callback's anchor), so it moves smoothly rather than in buffer-sized steps.
+/// Sound handed to the device but still on its way to the speaker (a phone's mixer, Bluetooth:
+/// 100 ms and more) has not been heard yet.
 /// Freezes while paused and during underruns; reports from callbacks that started before a
 /// seek are ignored. Content, not frames: at a playback speed other than 1 each frame carries the
 /// content it was time-stretched from, counted at the speed it was made at (see `Anchor`), so
@@ -35,12 +40,12 @@ impl AudioClock {
         let epoch = out.epoch();
         Self {
             out,
-            base: Mutex::new(Base { time: Duration::ZERO, epoch, wall: false }),
+            base: Mutex::new(Base { time: Duration::ZERO, epoch, wall: false, heard: 0 }),
             fallback: SystemClock::new(),
         }
     }
 
-    fn audio_now(&self, base: &Base) -> Duration {
+    fn audio_now(&self, base: &mut Base) -> Duration {
         let a = self.out.anchor();
         if a.epoch != base.epoch {
             return base.time;
@@ -49,10 +54,18 @@ impl AudioClock {
         let heard = if a.len == 0 {
             a.content_before as u128
         } else {
-            let into = now_ns().saturating_sub(a.at_ns);
-            let frames = (into as u128 * rate / 1_000_000_000).min(a.len as u128);
-            a.content_before as u128 + a.content_len as u128 * frames / a.len as u128
+            let content = |ns: u64| a.content_len as u128 * (ns as u128 * rate / 1_000_000_000) / a.len as u128;
+            let now = now_ns();
+            if now >= a.at_ns {
+                a.content_before as u128 + content(now - a.at_ns).min(a.content_len as u128)
+            } else {
+                // This buffer isn't at the speaker yet; the ones before it are playing, unless
+                // there was a pause or an underrun between, when `base.heard` holds time.
+                (a.content_before as u128).saturating_sub(content(a.at_ns - now))
+            }
         };
+        base.heard = base.heard.max(heard);
+        let heard = base.heard;
         base.time + Duration::from_nanos((heard * 1_000_000_000 / (rate * CONTENT_ONE as u128)) as u64)
     }
 
@@ -71,13 +84,13 @@ impl Clock for AudioClock {
     fn now(&self) -> Duration {
         let mut base = self.base.lock().unwrap();
         if !base.wall && self.audio_gone() {
-            self.fallback.set(self.audio_now(&base));
+            self.fallback.set(self.audio_now(&mut base));
             if !self.out.paused.load(Ordering::Relaxed) {
                 self.fallback.resume();
             }
             base.wall = true;
         }
-        if base.wall { self.fallback.now() } else { self.audio_now(&base) }
+        if base.wall { self.fallback.now() } else { self.audio_now(&mut base) }
     }
     fn pause(&self) {
         let _base = self.base.lock().unwrap();
@@ -95,6 +108,7 @@ impl Clock for AudioClock {
         let mut base = self.base.lock().unwrap();
         base.time = t;
         base.epoch = self.out.next_epoch();
+        base.heard = 0;
         self.fallback.set(t);
         base.wall = self.audio_gone();
     }
@@ -158,11 +172,13 @@ mod tests {
         // 100 ms buffer whose first frame reaches the speaker 30 ms from now.
         let rendered = std::time::Instant::now();
         null.render_realtime(100, Duration::from_millis(30));
+        let returned = std::time::Instant::now();
         assert!(clock.now() < Duration::from_millis(5), "nothing audible yet: {:?}", clock.now());
         std::thread::sleep(Duration::from_millis(80));
         // Expected: time since the callback minus the 30 ms delay, within the 100 ms buffer.
-        // Measured rather than assumed, so a sleep that overruns on a busy machine still checks.
-        let (before, mid, after) = (rendered.elapsed(), clock.now(), rendered.elapsed());
+        // Measured rather than assumed, so a busy machine still checks: the callback happened
+        // somewhere between `rendered` and `returned`.
+        let (before, mid, after) = (returned.elapsed(), clock.now(), rendered.elapsed());
         let expect = |t: Duration| t.saturating_sub(Duration::from_millis(30)).min(Duration::from_millis(100));
         let slack = Duration::from_millis(10);
         assert!(
@@ -186,6 +202,41 @@ mod tests {
         // That callback finishes now and reports 100 ms of (pre-seek) audio.
         out.shared.publish(Anchor { epoch: before_seek, content_before: 100 * CONTENT_ONE, len: 0, content_len: 0, at_ns: 0 });
         assert_eq!(clock.now(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn sound_on_its_way_to_the_speaker_is_not_heard_yet() {
+        let null = NullOutput::new(1000, 1);
+        let out = null.attach(Arc::new(Volume::default()));
+        let clock = AudioClock::new(out.shared.clone());
+        clock.resume();
+        let ms = |v: u64| v * 1_000_000;
+        let publish = |before: u64, at_ns: u64| {
+            out.shared.publish(Anchor { epoch: 0, content_before: before * CONTENT_ONE, len: 20, content_len: 20 * CONTENT_ONE, at_ns })
+        };
+        // From `from` ms on, by no more than the time that has passed since `since`.
+        let runs_from = |from: u64, since: std::time::Instant| {
+            let now = clock.now();
+            let most = Duration::from_millis(from + 1) + since.elapsed();
+            assert!(now >= Duration::from_millis(from) && now <= most, "{now:?}, not {from} ms to {most:?}");
+            now
+        };
+        // The device takes 20 ms buffers and plays them 100 ms later.
+        let t = std::time::Instant::now();
+        publish(300, now_ns() + ms(100));
+        runs_from(200, t);
+        // After a pause the same buffers' delay is silence: time waits, it doesn't go back.
+        let t = std::time::Instant::now();
+        publish(320, now_ns());
+        let paused = runs_from(320, t);
+        let t = std::time::Instant::now();
+        publish(340, now_ns() + ms(100));
+        let now = clock.now();
+        assert!(now >= paused && now <= paused.max(Duration::from_millis(241) + t.elapsed()), "{now:?} after {paused:?}");
+        // And nothing at all is heard before the first buffer arrives.
+        clock.set(Duration::from_secs(9));
+        out.shared.publish(Anchor { epoch: out.shared.epoch(), content_before: 0, len: 20, content_len: 20 * CONTENT_ONE, at_ns: now_ns() + ms(60_000) });
+        assert_eq!(clock.now(), Duration::from_secs(9));
     }
 
     #[test]
