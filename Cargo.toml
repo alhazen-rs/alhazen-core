@@ -15,7 +15,7 @@ categories = ["multimedia::video", "multimedia::audio", "multimedia"]
 include = ["src/**", "examples/**", "LICENSE", "NOTICE", "README.md"]
 
 [features]
-default = ["native", "http", "hls", "audio-output", "ffmpeg-cli", "media-foundation", "nvdec", "vaapi", "videotoolbox", "native-aac", "native-mp3"]
+default = ["native", "http", "hls", "audio-output", "ffmpeg-cli", "media-foundation", "nvdec", "vaapi", "videotoolbox", "mediacodec", "native-aac", "native-mp3"]
 # Pure-Rust, permissively licensed decoders: AV1 (rav1d), VP9 (vp9-mt), VP8 (oximedia-codec),
 # ProRes (oxideav-prores), Opus, Vorbis, FLAC (claxon); MP4/MOV demuxing.
 native = ["dep:rav1d", "dep:vp9-mt", "dep:oximedia-codec", "dep:oxideav-prores", "dep:re_mp4", "dep:opus-pure", "dep:lewton", "dep:claxon"]
@@ -42,6 +42,9 @@ vaapi = ["dep:libloading"]
 # ProRes where the Mac has hardware for them), AudioToolbox for ALAC, AC-3, E-AC-3 and xHE-AAC.
 # Nothing on other platforms.
 videotoolbox = ["dep:objc2-core-foundation", "dep:objc2-core-media", "dep:objc2-core-video", "dep:objc2-video-toolbox", "dep:objc2-audio-toolbox", "dep:objc2-core-audio-types"]
+# Android's own decoders (MediaCodec, Android 5 and newer): H.264, HEVC, VP8, VP9 and AV1, whichever the
+# device has. Loaded at runtime; nothing on other platforms.
+mediacodec = ["dep:libloading"]
 # Sound output through cpal. On Linux this needs ALSA development files (libasound2-dev).
 audio-output = ["dep:cpal"]
 
@@ -82,7 +85,7 @@ rav1d = { version = "1.1.0", optional = true }
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 rav1d = { version = "1.1.0", optional = true, default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libloading = { version = "0.9", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

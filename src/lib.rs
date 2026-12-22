@@ -17,6 +17,7 @@ pub mod hw;
 #[cfg(feature = "hls")]
 pub mod hls;
 mod player;
+pub mod mediacodec;
 pub mod mf;
 pub mod nal;
 pub mod nvdec;
