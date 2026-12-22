@@ -36,6 +36,11 @@ if let Some(frame) = player.current_frame() { /* draw it */ }
 - **Apple's decoders on macOS:** H.264 and HEVC (8- and 10-bit) on the GPU through
   VideoToolbox, plus AV1, VP9 and ProRes on Macs with hardware for them; ALAC, AC-3, E-AC-3 and
   xHE-AAC through AudioToolbox. Nothing to install (Apple Silicon, macOS 12 or later).
+- **Android phones' own decoders:** H.264, HEVC, VP8, VP9 and AV1 through MediaCodec, whichever
+  the phone has (10-bit where it can). On Android 10 and newer frames go to the screen without
+  being copied, each at its exact time: 1080p60 at 60 fps on a Snapdragon 680. VP8, VP9
+  and AV1 the hardware doesn't take go to the pure-Rust decoders. 64-bit phones; checked frame by
+  frame on that one so far.
 - **AMD and Intel GPUs on Linux:** H.264 (8-bit 4:2:0, progressive and MBAFF), HEVC (Main and
   Main 10), AV1 (profile 0, 8- and 10-bit; not fully tested on AMD or Intel hardware yet), VP9 (8- and 10-bit
   4:2:0) and VP8 decode on the GPU through VA-API, libva loaded at runtime. VA-API leaves
@@ -148,10 +153,22 @@ preferred first; `Bgra` is always the fallback:
 | `Yuv` | `VideoFrame::Yuv`, 8-bit planes + `ColorInfo` | Your own YUV shader |
 | `Yuv10` | `VideoFrame::Yuv`, 10-bit planes + HDR metadata (primaries, PQ/HLG, mastering, MaxCLL) | HDR-capable renderers |
 | `Native` (macOS) | `VideoFrame::Native`, VideoToolbox's IOSurface-backed pixel buffer | Zero-copy drawing (Metal, GPUI's `paint_surface`) |
+| `Native` (Android 10+) | `VideoFrame::Native`, the decoder's own `AHardwareBuffer` | Zero-copy: `mediacodec::Presenter` shows it on a window, or import it into Vulkan or OpenGL ES |
 | `DmaBuf` (Linux) | `VideoFrame::DmaBuf`, the GPU's picture as DMA-BUF file descriptors (NV12, or P010 for 10-bit) with DRM modifier, planes and colour description | Zero-copy drawing (EGL, Vulkan, Wayland). VA-API (AMD, Intel) exports; NVDEC exports only where CUDA reports DMA-BUF support (`CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED`, which an RTX 4060 on driver 620.85 doesn't); everywhere else the next format listed is used |
 
 A `DmaBuf` frame keeps its GPU picture from being decoded into again until it and its clones
 are dropped, so hold only the few frames you draw (the decoder keeps eight spares).
+
+On Android, hand frames to the presenter a little early and the system shows each on time:
+
+```rust,ignore
+// `window`: the ANativeWindow. Drop the presenter before the window goes away.
+let mut presenter = unsafe { Presenter::new(window) }?;
+// Every few milliseconds, until the same frame comes back:
+if let Some((VideoFrame::Native(frame), due)) = player.upcoming_frame(Duration::from_millis(50)) {
+    presenter.show(&frame, (x, y, width, height), Some(due));
+}
+```
 
 `stats().conversion` says how frames are made ready (`gpu`, `cpu`, `cpu (fallback)`,
 `zero-copy`) and `stats().hdr` the source's transfer function.
@@ -255,15 +272,15 @@ if let Some(m) = player.metadata() {
 
 ### Video
 
-| Codec | Pure Rust (all platforms) | Windows (Media Foundation) | macOS (VideoToolbox) | Linux, NVIDIA (NVDEC) | Linux, AMD/Intel (VA-API) | User's ffmpeg |
-|---|---|---|---|---|---|---|
-| AV1 | ✅ rav1d | ✅ GPU¹ | ✅ GPU¹ ³ | ✅ GPU¹ | ✅ GPU¹ ⁶ | ✅ |
-| VP9 | ✅ vp9-mt, multi-threaded | ✅ GPU¹ | ✅ GPU¹ ³ | ✅ GPU¹ | ✅ GPU¹ | ✅ |
-| VP8 | ✅ oximedia-codec | | | ✅ GPU¹ | ✅ GPU¹ (Intel) | ✅ |
-| Apple ProRes (422, 4444, interlaced) | ✅ oxideav-prores | | ✅ GPU¹ ³ | | | ✅ |
-| H.264 / AVC | | ✅ GPU or software | ✅ GPU | ✅ GPU | ✅ GPU⁴ | ✅ |
-| H.265 / HEVC | | ✅ GPU² | ✅ GPU | ✅ GPU | ✅ GPU⁵ | ✅ |
-| MJPEG, MPEG-4 Part 2, others | | | | | | ✅ |
+| Codec | Pure Rust (all platforms) | Windows (Media Foundation) | macOS (VideoToolbox) | Linux, NVIDIA (NVDEC) | Linux, AMD/Intel (VA-API) | Android (MediaCodec) | User's ffmpeg |
+|---|---|---|---|---|---|---|---|
+| AV1 | ✅ rav1d | ✅ GPU¹ | ✅ GPU¹ ³ | ✅ GPU¹ | ✅ GPU¹ ⁶ | ✅ GPU¹ | ✅ |
+| VP9 | ✅ vp9-mt, multi-threaded | ✅ GPU¹ | ✅ GPU¹ ³ | ✅ GPU¹ | ✅ GPU¹ | ✅ GPU¹ | ✅ |
+| VP8 | ✅ oximedia-codec | | | ✅ GPU¹ | ✅ GPU¹ (Intel) | ✅ GPU¹ | ✅ |
+| Apple ProRes (422, 4444, interlaced) | ✅ oxideav-prores | | ✅ GPU¹ ³ | | | | ✅ |
+| H.264 / AVC | | ✅ GPU or software | ✅ GPU | ✅ GPU | ✅ GPU⁴ | ✅ GPU or software | ✅ |
+| H.265 / HEVC | | ✅ GPU² | ✅ GPU | ✅ GPU | ✅ GPU⁵ | ✅ GPU or software⁷ | ✅ |
+| MJPEG, MPEG-4 Part 2, others | | | | | | | ✅ |
 
 ¹ Used when the GPU decodes it and `prefer_hardware` is on (the default); otherwise the pure-Rust
 decoder is used.
@@ -273,6 +290,7 @@ elsewhere the pure-Rust decoder is used.
 ⁴ 8-bit 4:2:0, progressive or MBAFF; field pictures and FMO go to the next backend.
 ⁵ Main and Main 10 (4:2:0, 8- and 10-bit); range extensions, screen content and level 8.5 streams go to the next backend.
 ⁶ Profile 0 (4:2:0, 8- and 10-bit) on GPUs that decode AV1 (AMD RDNA 2 and newer, Intel Xe and newer). Not fully tested on those GPUs yet.
+⁷ 10-bit HEVC only on phones whose hardware decodes it.
 
 8- and 10-bit video is supported. Frames are delivered as 8-bit BGRA, converted with the
 stream's BT.601/BT.709 matrix and range.
@@ -307,11 +325,12 @@ Each stream is offered to the backends in priority order; the first that claims 
 | `videotoolbox` | macOS | H.264/HEVC always; AV1/VP9/ProRes only with a hardware decoder. Audio only where the pure-Rust decoders have none (ALAC, AC-3, E-AC-3, xHE-AAC). |
 | `nvdec` | Linux, NVIDIA | Video the GPU decodes at the stream's size. VP8/VP9/AV1 only with `prefer_hardware` (otherwise after `native`). |
 | `vaapi` | Linux, AMD/Intel | H.264 (8-bit 4:2:0, frames), HEVC (Main, Main 10), AV1 (profile 0), VP9 (8- and 10-bit 4:2:0) and VP8 the GPU decodes, at sizes its driver takes. NVIDIA's VA-API driver is left to `nvdec`. |
+| `mediacodec` | Android | H.264/HEVC whenever the phone has a decoder. AV1 too (Android's software decoder is faster than ours on ARM). VP8/VP9 only with a hardware decoder. 4:2:0, at sizes it takes. |
 | `native` | all | The pure-Rust decoders. |
 | `ffmpeg-cli` | all | Whatever the user's `ffmpeg -decoders` lists. GPU decoding with `-hwaccel auto`. |
 
 - `PlayerConfig::prefer_hardware = false` puts `native` before the GPU decoders
-  (`media-foundation`, `videotoolbox`, `nvdec`) for VP8/VP9/AV1/ProRes.
+  (`media-foundation`, `videotoolbox`, `nvdec`, `mediacodec`) for VP8/VP9/AV1/ProRes.
 - **A decoder that can't decode a stream** hands it to the next backend automatically, e.g. a
   GPU without 10-bit H.264 or 4:4:4 support. GPU decoders don't even take such streams when the
   file's setup data shows the variant up front.

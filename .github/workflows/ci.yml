@@ -114,3 +114,25 @@ jobs:
         with:
           name: mf-check-windows
           path: mf-check-windows
+
+  # Compiles for phones with everything on; nothing runs here (see scripts/mediacodec_check.sh for
+  # checking a real one).
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-linux-android
+      - name: Use the runner's NDK
+        run: |
+          bin=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          echo "CC_aarch64_linux_android=$bin/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+      - run: cargo clippy --target aarch64-linux-android --lib --example mediacodec-check --locked -- -D warnings
+      - run: cargo build --target aarch64-linux-android --example mediacodec-check --locked
