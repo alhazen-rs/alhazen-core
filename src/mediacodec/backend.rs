@@ -15,7 +15,8 @@ struct Device;
 
 impl Catalogue for Device {
     fn has_decoder(&self, codec: HwCodec, hardware_only: bool) -> bool {
-        codec::decoder(codec).is_some_and(|hardware| hardware || !hardware_only)
+        // Android's software AV1 decoder has the assembly ours lacks on ARM (see Cargo.toml).
+        codec::decoder(codec).is_some_and(|hardware| hardware || !hardware_only || codec == HwCodec::Av1)
     }
 }
 
@@ -44,7 +45,8 @@ impl Backend for MediaCodecBackend {
         Err(Error::UnsupportedContainer)
     }
     fn supports_video(&self, stream: &StreamInfo) -> bool {
-        profile::format(stream).is_none_or(|f| f.chroma == Chroma::Yuv420 && f.bit_depth <= 10) && select::claims(stream, &Device, self.prefer_hardware)
+        let fits = |s: &StreamInfo| HwCodec::of(s).is_some_and(|c| codec::takes_size(c, s.width, s.height));
+        profile::format(stream).is_none_or(|f| f.chroma == Chroma::Yuv420 && f.bit_depth <= 10) && select::claims(stream, &Device, self.prefer_hardware) && fits(stream)
     }
     fn open_video_decoder(&self, stream: &StreamInfo, _threads: usize, prefs: OutputPrefs) -> Result<Box<dyn VideoDecoder>> {
         Ok(Box::new(MediaCodecVideoDecoder::new(stream, prefs)?))

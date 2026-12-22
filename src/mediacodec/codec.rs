@@ -44,6 +44,31 @@ pub fn decoder(codec: HwCodec) -> Option<bool> {
     })
 }
 
+/// Whether the device's preferred decoder takes pictures this big, asked once per codec and size.
+/// Up to 1080p they all do.
+pub fn takes_size(codec: HwCodec, width: u32, height: u32) -> bool {
+    type Known = HashMap<(HwCodec, u32, u32), bool>;
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    if width as u64 * height as u64 <= 1920 * 1088 {
+        return true;
+    }
+    let Some(mime) = mime(codec) else { return false };
+    *KNOWN.lock().unwrap().get_or_insert_default().entry((codec, width, height)).or_insert_with(|| {
+        let configured = || -> Result<()> {
+            let mut f = Format::new()?;
+            f.set_string(c"mime", mime);
+            f.set(c"width", width as i32);
+            f.set(c"height", height as i32);
+            let c = Codec::new(mime, None)?;
+            // SAFETY: live objects; no surface and no DRM.
+            check(unsafe { (c.api.configure)(c.raw, f.raw, std::ptr::null_mut(), std::ptr::null_mut(), 0) }, "configure")
+        };
+        let takes = configured().is_ok();
+        log::info!("MediaCodec {}: {width}x{height} {}", mime.to_string_lossy(), if takes { "fits" } else { "is too big" });
+        takes
+    })
+}
+
 fn check(status: i32, what: &str) -> Result<()> {
     if status == sys::OK { Ok(()) } else { Err(Error::Decode(format!("MediaCodec: {what} failed ({status})"))) }
 }

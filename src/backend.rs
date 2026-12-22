@@ -136,6 +136,12 @@ impl Registry {
         Err(last_err.unwrap_or(Error::UnsupportedContainer))
     }
 
+    /// The backend that gets to decode this video stream first.
+    #[cfg(feature = "hls")]
+    pub(crate) fn preferred(&self, stream: &StreamInfo) -> Option<&'static str> {
+        self.ordered(None).iter().find(|b| b.supports_video(stream)).map(|b| b.name())
+    }
+
     /// Whether some backend can decode `stream` (by its codec; the stream may not be open yet).
     pub fn can_decode(&self, stream: &StreamInfo) -> bool {
         use crate::demux::StreamKind;
