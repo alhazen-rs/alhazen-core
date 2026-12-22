@@ -20,13 +20,23 @@ pub fn mime(codec: HwCodec) -> Option<&'static CStr> {
     })
 }
 
+/// Android's own software decoder, where nothing else here decodes the codec: for streams the
+/// device's hardware turns out not to take (10-bit HEVC on cheaper phones).
+pub fn software(codec: HwCodec) -> Option<&'static CStr> {
+    match codec {
+        HwCodec::H264 => Some(c"c2.android.avc.decoder"),
+        HwCodec::Hevc => Some(c"c2.android.hevc.decoder"),
+        _ => None,
+    }
+}
+
 /// Whether the device's preferred decoder for `codec` exists and runs on its hardware; asked
 /// once per codec, by creating it.
 pub fn decoder(codec: HwCodec) -> Option<bool> {
     static KNOWN: Mutex<Option<HashMap<HwCodec, Option<bool>>>> = Mutex::new(None);
     let mime = mime(codec)?;
     *KNOWN.lock().unwrap().get_or_insert_default().entry(codec).or_insert_with(|| {
-        let c = Codec::new(mime).ok()?;
+        let c = Codec::new(mime, None).ok()?;
         let name = c.name();
         log::info!("MediaCodec {}: {}", mime.to_string_lossy(), name.as_deref().unwrap_or("(unnamed)"));
         // Before Android 9 it doesn't say; those devices' own decoders come first in the list.
@@ -61,6 +71,34 @@ impl Format {
         unsafe { (self.api.format_set_int32)(self.raw, key.as_ptr(), value) }
     }
 
+    /// A rectangle's left, top, right and bottom, inclusive.
+    pub fn rect(&self, key: &CStr) -> Option<[i32; 4]> {
+        let mut r = [0; 4];
+        let [left, top, right, bottom] = &mut r;
+        // SAFETY: as above.
+        unsafe { (self.api.format_get_rect?)(self.raw, key.as_ptr(), left, top, right, bottom) }.then_some(r)
+    }
+
+    pub fn bytes(&self, key: &CStr) -> Option<Vec<u8>> {
+        let (mut data, mut len) = (std::ptr::null_mut(), 0);
+        // SAFETY: as above; the bytes belong to the format and are copied while it is borrowed.
+        unsafe {
+            if !(self.api.format_get_buffer)(self.raw, key.as_ptr(), &mut data, &mut len) || data.is_null() {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(data.cast::<u8>(), len).to_vec())
+        }
+    }
+
+    /// Everything in it, for the log.
+    pub fn describe(&self) -> String {
+        // SAFETY: a live format; the string is its own until the next call, and copied here.
+        unsafe {
+            let s = (self.api.format_to_string)(self.raw);
+            if s.is_null() { String::new() } else { CStr::from_ptr(s).to_string_lossy().into_owned() }
+        }
+    }
+
     pub fn get(&self, key: &CStr) -> Option<i32> {
         let mut v = 0;
         // SAFETY: as above; `v` outlives the call.
@@ -93,10 +131,16 @@ pub struct Codec {
 unsafe impl Send for Codec {}
 
 impl Codec {
-    pub fn new(mime: &CStr) -> Result<Codec> {
+    /// The device's preferred decoder for `mime`, or the one called `name`.
+    pub fn new(mime: &CStr, name: Option<&CStr>) -> Result<Codec> {
         let api = api().ok_or(Error::Unsupported("MediaCodec"))?;
-        // SAFETY: a terminated string.
-        let raw = unsafe { (api.create_decoder_by_type)(mime.as_ptr()) };
+        // SAFETY: terminated strings.
+        let raw = unsafe {
+            match name {
+                Some(n) => (api.create_by_name)(n.as_ptr()),
+                None => (api.create_decoder_by_type)(mime.as_ptr()),
+            }
+        };
         if raw.is_null() { Err(Error::Unsupported("this codec by the device's decoders")) } else { Ok(Codec { api, raw, started: false }) }
     }
 

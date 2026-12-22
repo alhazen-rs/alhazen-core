@@ -4,30 +4,43 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CStr;
 use std::time::{Duration, Instant};
 
-use super::codec::{Codec, Format, Output, mime};
-use super::picture::{self, Geometry};
+use super::codec::{Codec, Format, Output, mime, software};
+use super::picture::{self, Crop, Layout};
 use super::sys::FLAG_END_OF_STREAM;
 use crate::color::{ColorInfo, ColorMatrix, StreamColor, Transfer};
-use crate::decode::{DecodedFrame, VideoDecoder, YuvFrame};
-use crate::demux::{Packet, StreamInfo};
+use crate::decode::{DecodedFrame, PixelLayout, VideoDecoder, YuvFrame};
+use crate::demux::{Codec as StreamCodec, Packet, StreamInfo};
 use crate::hw::select::HwCodec;
 use crate::nal::{AnnexB, ParamSetFormat};
 use crate::nvdec::profile;
 use crate::output::OutputPrefs;
+use crate::vaapi::vp9;
 use crate::{Error, Result};
 
 /// How long the decoder may go without taking input or giving output before it counts as hung.
 const STALL: Duration = Duration::from_secs(5);
 const WAIT_US: i64 = 5_000;
+/// Packets a decoder may take before its first picture. Some take a stream they can't decode
+/// and never say so (Android's software HEVC, given 10-bit).
+const MAX_SILENT: usize = 64;
 
 struct Out {
-    geometry: Geometry,
+    /// `Err`: one that can't be read, which only matters if a picture comes in it.
+    layout: Result<Layout>,
+    crop: Crop,
     color: ColorInfo,
 }
 
 pub struct MediaCodecVideoDecoder {
     codec: Codec,
     mime: &'static CStr,
+    deep: bool,
+    /// The decoder to turn to if the first fails before its first picture.
+    second: Option<&'static CStr>,
+    /// What was queued since the last keyframe, until the first picture comes, for `second`.
+    unproven: Option<Vec<(Vec<u8>, i64)>>,
+    /// Packets taken without ever having given a picture; `None` once it has.
+    silent: Option<usize>,
     /// VP9 whose first packet hasn't come: only that says whether it is 10-bit.
     vp9_unread: bool,
     stream: StreamInfo,
@@ -46,9 +59,19 @@ pub struct MediaCodecVideoDecoder {
     ended: bool,
 }
 
+/// Whether a VP9 frame of a 4:2:0 profile is shown: `show_existing_frame` or `show_frame`, after
+/// the marker and profile (two bits each), with the frame type between them.
+fn vp9_shown(frame: &[u8]) -> bool {
+    frame.first().is_some_and(|b| b & 0x08 != 0 || b & 0x02 != 0)
+}
+
+fn silent() -> Error {
+    Error::Unsupported("this video by the device's decoder (it gives no pictures)")
+}
+
 /// A started decoder: asked for 10-bit output when `deep`, which one that can't give it answers
 /// with 8-bit.
-fn open(mime: &CStr, stream: &StreamInfo, deep: bool) -> Result<Codec> {
+fn open(mime: &CStr, name: Option<&CStr>, stream: &StreamInfo, deep: bool) -> Result<Codec> {
     let (w, h) = (stream.width.max(16) as i32, stream.height.max(16) as i32);
     let start = |color_format: i32| -> Result<Codec> {
         let mut f = Format::new()?;
@@ -58,7 +81,7 @@ fn open(mime: &CStr, stream: &StreamInfo, deep: bool) -> Result<Codec> {
         f.set(c"color-format", color_format);
         // Room for the largest keyframe: half the raw picture, as no real stream reaches.
         f.set(c"max-input-size", (w.saturating_mul(h) / 4 * 3).max(1 << 20));
-        let mut codec = Codec::new(mime)?;
+        let mut codec = Codec::new(mime, name)?;
         codec.start(&f)?;
         Ok(codec)
     };
@@ -84,8 +107,13 @@ impl MediaCodecVideoDecoder {
         };
         let deep = profile::format(stream).is_some_and(|f| f.bit_depth > 8);
         Ok(Self {
-            codec: open(mime, stream, deep)?,
+            codec: open(mime, None, stream, deep)?,
             mime,
+            deep,
+            // Android's software decoders of these are 8-bit only.
+            second: software(kind).filter(|_| !deep),
+            unproven: Some(Vec::new()),
+            silent: Some(0),
             vp9_unread: kind == HwCodec::Vp9,
             stream: stream.clone(),
             signalled: StreamColor::of(stream),
@@ -110,22 +138,23 @@ impl MediaCodecVideoDecoder {
         let size = |key| f.get(key).and_then(|v| usize::try_from(v).ok());
         let missing = || Error::Decode("MediaCodec: an output format without a size".into());
         let (w, h) = (size(c"width").ok_or_else(missing)?, size(c"height").ok_or_else(missing)?);
-        let color_format = f.get(c"color-format").unwrap_or(picture::SEMI_PLANAR);
-        // The crop rectangle is inclusive.
-        let (left, top, width, height) = match (size(c"crop-left"), size(c"crop-top"), size(c"crop-right"), size(c"crop-bottom")) {
-            (Some(l), Some(t), Some(r), Some(b)) if r >= l && b >= t => (l, t, r + 1 - l, b + 1 - t),
-            _ => (0, 0, w, h),
+        // The visible part, inclusive: one value on Android 9 and newer, else four.
+        let corners = f.rect(c"crop").or_else(|| Some([f.get(c"crop-left")?, f.get(c"crop-top")?, f.get(c"crop-right")?, f.get(c"crop-bottom")?]));
+        let crop = match corners.map(|c| c.map(|v| usize::try_from(v).unwrap_or(0))) {
+            Some([left, top, right, bottom]) if right > left && bottom > top => Crop { left, top, width: right + 1 - left, height: bottom + 1 - top },
+            _ => Crop { left: 0, top: 0, width: w, height: h },
         };
-        let bytes = if color_format == picture::P010 { 2 } else { 1 };
-        let geometry = Geometry {
-            color_format,
-            stride: size(c"stride").filter(|s| *s >= w * bytes).unwrap_or(w * bytes),
-            slice_height: size(c"slice-height").filter(|s| *s >= top + height).unwrap_or(h),
-            left,
-            top,
-            width,
-            height,
-        };
+        let layout = f.bytes(c"image-data").and_then(|i| Layout::described(&i)).map_or_else(
+            || {
+                let color_format = f.get(c"color-format").unwrap_or(picture::SEMI_PLANAR);
+                let row = w * if color_format == picture::P010 { 2 } else { 1 };
+                let stride = size(c"stride").filter(|s| *s >= row).unwrap_or(row);
+                let slice_height = size(c"slice-height").filter(|s| *s >= crop.top + crop.height).unwrap_or(h);
+                Layout::fixed(color_format, stride, slice_height)
+            },
+            Ok,
+        );
+        let height = crop.height;
         let vui = self.stream.extradata.as_deref().and_then(|c| crate::nal::vui_color(&self.stream.codec, c));
         let mut color = ColorInfo::resolve(&self.stream, vui, height as u32);
         // What the decoder read in the bitstream, where neither container nor SPS said. Android's
@@ -152,24 +181,51 @@ impl MediaCodecVideoDecoder {
             };
         }
         color.apply_stream(&self.signalled);
-        log::debug!("MediaCodec output: {geometry:?} {color:?}");
-        Ok(Out { geometry, color })
+        log::debug!("MediaCodec output: {} → {layout:?} {crop:?} {color:?}", f.describe());
+        Ok(Out { layout, crop, color })
     }
 
     /// Takes one output if there is one within `timeout_us`. Returns whether there was.
     fn pull(&mut self, timeout_us: i64) -> Result<bool> {
+        let result = self.pull_from(timeout_us);
+        if !self.ready.is_empty() {
+            self.unproven = None;
+            self.silent = None;
+        }
+        match result {
+            Err(e) if self.unproven.is_some() => self.turn_to_second(e).map(|()| true),
+            r => r,
+        }
+    }
+
+    /// The first decoder failed before showing anything: everything so far goes to the second.
+    fn turn_to_second(&mut self, why: Error) -> Result<()> {
+        let (Some(name), Some(packets)) = (self.second.take(), self.unproven.take()) else { return Err(why) };
+        log::info!("{} can't decode this ({why}); using {}", self.name().unwrap_or("MediaCodec".into()), name.to_string_lossy());
+        self.codec = open(self.mime, Some(name), &self.stream, self.deep)?;
+        self.out = None;
+        for (data, us) in packets {
+            self.queue(&data, us, 0)?;
+        }
+        if self.eof {
+            self.queue(&[], 0, FLAG_END_OF_STREAM)?;
+        }
+        Ok(())
+    }
+
+    fn pull_from(&mut self, timeout_us: i64) -> Result<bool> {
         let Self { codec, out, ready, pts, ten_bit, .. } = self;
         let output = codec.output(timeout_us, |data, us| {
             let out = out.as_ref().ok_or_else(|| Error::Decode("MediaCodec: a picture before its format".into()))?;
-            let g = &out.geometry;
-            let (planes, bit_depth, strides) = picture::read(data, g, *ten_bit)?;
+            let layout = out.layout.as_ref().map_err(|e| Error::Decode(e.to_string()))?;
+            let (planes, bit_depth, strides) = picture::read(data, layout, &out.crop, *ten_bit)?;
             let exact = pts.remove(&us).unwrap_or(Duration::from_micros(us.max(0) as u64));
             // Pictures come in display order: earlier timestamps left were never shown.
             *pts = pts.split_off(&us);
             ready.push_back(DecodedFrame::Yuv(YuvFrame {
-                width: g.width as u32,
-                height: g.height as u32,
-                layout: picture::LAYOUT,
+                width: out.crop.width as u32,
+                height: out.crop.height as u32,
+                layout: PixelLayout::I420,
                 planes,
                 bit_depth,
                 strides,
@@ -179,7 +235,12 @@ impl MediaCodecVideoDecoder {
             Ok(())
         })?;
         match output {
-            Output::Buffer { end } => self.ended |= end,
+            Output::Buffer { end } => {
+                self.ended |= end;
+                if end && self.ready.is_empty() && self.silent.is_some_and(|n| n > 0) {
+                    return Err(silent());
+                }
+            }
             Output::FormatChanged(f) => self.out = Some(self.on_format(&f)?),
             Output::Nothing => return Ok(false),
         }
@@ -189,14 +250,31 @@ impl MediaCodecVideoDecoder {
     /// Queues input, collecting output while the decoder has no room for it.
     fn queue(&mut self, data: &[u8], us: i64, flags: u32) -> Result<()> {
         let mut last = Instant::now();
-        while !self.codec.queue(data, us as u64, flags, if self.ready.is_empty() { WAIT_US } else { 0 })? {
+        loop {
+            match self.codec.queue(data, us as u64, flags, if self.ready.is_empty() { WAIT_US } else { 0 }) {
+                Ok(true) => break,
+                Ok(false) => {}
+                // The packet is among those the second decoder gets.
+                Err(e) if self.unproven.is_some() => return self.turn_to_second(e),
+                Err(e) => return Err(e),
+            }
+            let second = self.second.is_some();
             if self.pull(WAIT_US)? {
+                if second && self.second.is_none() {
+                    return Ok(());
+                }
                 last = Instant::now();
             } else if last.elapsed() > STALL {
                 return Err(Error::Decode("MediaCodec stopped taking input".into()));
             }
         }
         self.fed = true;
+        if let Some(n) = self.silent.as_mut().filter(|_| !data.is_empty()) {
+            *n += 1;
+            if *n > MAX_SILENT {
+                return Err(silent());
+            }
+        }
         Ok(())
     }
 }
@@ -206,6 +284,10 @@ impl VideoDecoder for MediaCodecVideoDecoder {
         if packet.data.is_empty() {
             return Ok(());
         }
+        // Layers of one picture (spatial SVC) would come out as pictures of their own.
+        if self.stream.codec == StreamCodec::Vp9 && vp9::frames(&packet.data).iter().filter(|f| vp9_shown(f)).count() > 1 {
+            return Err(Error::Unsupported("layered VP9 by MediaCodec"));
+        }
         if std::mem::take(&mut self.vp9_unread) {
             // Two marker bits, then the profile's low and high bit: 1 and 3 aren't 4:2:0, 2 and 3
             // are deeper than 8 bits.
@@ -214,17 +296,27 @@ impl VideoDecoder for MediaCodecVideoDecoder {
                 return Err(Error::Unsupported("VP9 other than 4:2:0 by MediaCodec"));
             }
             if head & 0x10 != 0 {
-                self.codec = open(self.mime, &self.stream, true)?;
+                self.codec = open(self.mime, None, &self.stream, true)?;
             }
         }
         let us = packet.pts.as_micros() as i64;
         self.pts.insert(us, packet.pts);
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.clear();
-        let result = match &self.annexb {
-            Some(conv) => conv.convert(&packet.data, packet.keyframe, &mut scratch).and_then(|()| self.queue(&scratch, us, 0)),
-            None => self.queue(&packet.data, us, 0),
+        let data = match &self.annexb {
+            Some(conv) => {
+                conv.convert(&packet.data, packet.keyframe, &mut scratch)?;
+                &scratch
+            }
+            None => &packet.data,
         };
+        if let Some(kept) = self.unproven.as_mut().filter(|_| self.second.is_some()) {
+            if packet.keyframe {
+                kept.clear();
+            }
+            kept.push((data.clone(), us));
+        }
+        let result = self.queue(data, us, 0);
         self.scratch = scratch;
         result
     }
@@ -262,6 +354,9 @@ impl VideoDecoder for MediaCodecVideoDecoder {
     fn flush(&mut self) {
         self.ready.clear();
         self.pts.clear();
+        if let Some(kept) = &mut self.unproven {
+            kept.clear();
+        }
         (self.eof, self.ended) = (false, false);
         // Parameter sets go before every keyframe, so nothing needs sending again.
         if std::mem::take(&mut self.fed)
