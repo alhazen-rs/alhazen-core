@@ -18,6 +18,10 @@ pub enum VideoFrame {
     /// macOS: VideoToolbox's pixel buffer, for drawing without a copy (`FrameFormat::Native`).
     #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
     Native(crate::apple::NativeFrame),
+    /// Android: the decoder's own hardware buffer, for showing without a copy
+    /// (`FrameFormat::Native`).
+    #[cfg(all(target_os = "android", feature = "mediacodec"))]
+    Native(crate::mediacodec::NativeFrame),
     /// Linux: the GPU's picture as DMA-BUF file descriptors, for drawing without a copy
     /// (`FrameFormat::DmaBuf`).
     #[cfg(target_os = "linux")]
@@ -29,7 +33,7 @@ impl VideoFrame {
         match self {
             VideoFrame::Bgra { pts, .. } => *pts,
             VideoFrame::Yuv(f) => f.pts,
-            #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+            #[cfg(any(all(target_os = "macos", feature = "videotoolbox"), all(target_os = "android", feature = "mediacodec")))]
             VideoFrame::Native(f) => f.pts,
             #[cfg(target_os = "linux")]
             VideoFrame::DmaBuf(f) => f.pts(),
@@ -39,7 +43,7 @@ impl VideoFrame {
         match self {
             VideoFrame::Bgra { width, height, .. } => (*width, *height),
             VideoFrame::Yuv(f) => (f.width, f.height),
-            #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+            #[cfg(any(all(target_os = "macos", feature = "videotoolbox"), all(target_os = "android", feature = "mediacodec")))]
             VideoFrame::Native(f) => (f.width, f.height),
             #[cfg(target_os = "linux")]
             VideoFrame::DmaBuf(f) => (f.width(), f.height()),
@@ -105,7 +109,9 @@ pub enum FrameFormat {
     Yuv,
     /// Planar YUV keeping 10-bit samples (16-bit planes) and HDR metadata.
     Yuv10,
-    /// macOS: VideoToolbox's own pixel buffer, for zero-copy drawing (SDR sources only).
+    /// The system decoder's own picture, for zero-copy drawing (`VideoFrame::Native`). macOS:
+    /// VideoToolbox's pixel buffer (SDR sources only). Android 10 and newer: MediaCodec's
+    /// hardware buffer, HDR included; show it with `mediacodec::Presenter`.
     Native,
     /// Linux: the GPU's picture as DMA-BUF file descriptors (`VideoFrame::DmaBuf`), for zero-copy
     /// drawing through EGL, Vulkan or Wayland. NV12, or P010 for 10-bit sources, with the colour
@@ -174,6 +180,19 @@ impl FrameQueue {
             self.space.notify_all();
         }
         due
+    }
+
+    /// The frame due at `now` as `frame_for` gives it, else the next one due by `until`: called
+    /// again, the one after that. Nothing is skipped that can still be shown in time.
+    pub fn frame_by(&self, now: Duration, until: Duration) -> Option<VideoFrame> {
+        if let Some(due) = self.frame_for(now) {
+            return Some(due);
+        }
+        let mut q = self.inner.lock().unwrap();
+        q.frames.front().filter(|(_, f)| f.pts() <= until)?;
+        let next = q.frames.pop_front().map(|(_, f)| f);
+        self.space.notify_all();
+        next
     }
 
     /// Counts a frame the decode side discarded because it was already late.
@@ -266,6 +285,20 @@ mod tests {
 
     fn frame(ms: u64) -> VideoFrame {
         VideoFrame::Bgra { width: 1, height: 1, bgra: Arc::from(vec![0u8; 4]), pts: Duration::from_millis(ms) }
+    }
+
+    #[test]
+    fn frames_ahead_come_one_by_one_and_only_late_ones_are_dropped() {
+        let q = FrameQueue::new(8);
+        let ms = Duration::from_millis;
+        for t in [0, 16, 33, 50, 66] {
+            assert!(q.push(0, frame(t)));
+        }
+        let next = |now, until| q.frame_by(ms(now), ms(until)).map(|f| f.pts());
+        assert_eq!(next(20, 55), Some(ms(16)), "0 is too late");
+        assert_eq!(q.dropped(), 1);
+        assert_eq!((next(20, 55), next(20, 55), next(20, 55)), (Some(ms(33)), Some(ms(50)), None));
+        assert_eq!((q.dropped(), q.len()), (1, 1));
     }
 
     #[test]

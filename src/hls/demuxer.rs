@@ -240,6 +240,9 @@ impl HlsDemuxer {
             Playlist::Master(m) => (m.variants, m.audio),
         };
         let mut blacklist: Vec<bool> = variants.iter().map(|v| !decodable(registry, &v.codecs)).collect();
+        if cfg!(target_os = "android") {
+            leave_out_too_big(&variants, &mut blacklist, |s| registry.preferred(s) == Some("mediacodec"));
+        }
         if blacklist.iter().all(|&b| b) {
             let mut codecs: Vec<String> = variants.iter().flat_map(|v| v.codecs.clone()).collect();
             codecs.sort();
@@ -571,6 +574,27 @@ fn same_format(a: &StreamInfo, b: &StreamInfo) -> bool {
         && (a.width, a.height, a.sample_rate, a.channels) == (b.width, b.height, b.sample_rate, b.channels)
 }
 
+/// Phones play above 1080p with their video hardware or not at all: variants it doesn't take are
+/// left out, as long as others remain.
+fn leave_out_too_big(variants: &[VariantStream], blacklist: &mut [bool], hardware: impl Fn(&StreamInfo) -> bool) {
+    let keep: Vec<bool> = variants
+        .iter()
+        .map(|v| {
+            let Some((w, h)) = v.resolution.filter(|(w, h)| *w as u64 * *h as u64 > 1920 * 1088) else { return true };
+            v.codecs.iter().map(|c| Codec::from_mp4_codec_string(c)).all(|codec| {
+                let mut s = StreamInfo::new(0, StreamKind::Video, codec);
+                (s.width, s.height) = (w, h);
+                crate::hw::select::HwCodec::of(&s).is_none() || hardware(&s)
+            })
+        })
+        .collect();
+    if keep.iter().zip(blacklist.iter()).any(|(&keep, &out)| keep && !out) {
+        for (out, keep) in blacklist.iter_mut().zip(keep) {
+            *out |= !keep;
+        }
+    }
+}
+
 /// Whether every codec named in a variant's `CODECS` can be decoded (unknown names pass: the
 /// segment will tell).
 fn decodable(registry: &Registry, codecs: &[String]) -> bool {
@@ -588,6 +612,28 @@ fn decodable(registry: &Registry, codecs: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variants_too_big_for_a_phone_are_left_out() {
+        let variant = |codec: &str, w, h| VariantStream {
+            uri: Url::parse("http://x/").unwrap(),
+            bandwidth: 0,
+            average_bandwidth: None,
+            codecs: vec![codec.into(), "mp4a.40.2".into()],
+            resolution: Some((w, h)),
+            frame_rate: None,
+            audio_group: None,
+        };
+        let all = [variant("avc1.64002A", 1920, 1080), variant("vp09.00.51.08", 3840, 2160), variant("hvc1.1.6.L150", 3840, 2160)];
+        let hevc_only = |s: &StreamInfo| s.codec == Codec::Hevc && s.width == 3840;
+        let mut blacklist = [false; 3];
+        leave_out_too_big(&all, &mut blacklist, hevc_only);
+        assert_eq!(blacklist, [false, true, false]);
+        // Better slow than nothing.
+        let mut blacklist = [false; 1];
+        leave_out_too_big(&all[1..2], &mut blacklist, hevc_only);
+        assert_eq!(blacklist, [false]);
+    }
 
     fn control(current: usize) -> HlsControl {
         HlsControl {
@@ -627,10 +673,9 @@ mod tests {
             returned: Duration::ZERO,
         };
         let c = control(1);
-        assert_eq!(sel.on_segment(&segment(0, 1), &c, Duration::from_secs(4)), None, "one sample is not enough");
-        assert_eq!(sel.on_segment(&segment(1, 1), &c, Duration::from_secs(4)), None);
+        assert_eq!(sel.on_segment(&segment(0, 1), &c, Duration::from_secs(1)), None, "only one segment ahead");
         // A segment is opened when reading reaches it: the position read is its start (2 s), and
-        // the downloads are three segments further (5 s). Three fast downloads: up.
+        // the downloads are three segments further (5 s). Fast ones: up.
         sel.returned = Duration::from_secs(2);
         assert_eq!(sel.on_segment(&segment(2, 1), &c, Duration::from_secs(5)), Some(0));
     }

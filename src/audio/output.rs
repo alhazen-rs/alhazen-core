@@ -366,6 +366,44 @@ pub(crate) fn open_output(config: &AudioOutputConfig, volume: Arc<Volume>) -> Re
     }
 }
 
+/// Android's word on when a buffer will be heard, made usable: it says nothing (zero) for the
+/// first buffers, and differs by up to a buffer from one callback to the next, while the device
+/// itself plays one buffer right after the other.
+#[cfg(any(test, target_os = "android"))]
+struct DelayFilter {
+    rate: u32,
+    /// When the next buffer starts being heard (`now_ns` time), from the ones before it.
+    next_at: Option<f64>,
+}
+
+#[cfg(any(test, target_os = "android"))]
+impl DelayFilter {
+    /// Until Android says: what phones' ordinary (not low-latency) output takes.
+    const GUESS: f64 = 100e6;
+    /// How much of the difference between expected and reported each buffer takes on.
+    const FOLLOW: f64 = 0.05;
+    /// A difference this big is real: another output (Bluetooth), or the device stood still.
+    const JUMP: f64 = 150e6;
+
+    fn new(rate: u32) -> DelayFilter {
+        DelayFilter { rate: rate.max(1), next_at: None }
+    }
+
+    /// How long after `now` a buffer of `frames` is heard, `reported` being Android's answer.
+    fn next(&mut self, now: u64, reported: Duration, frames: usize) -> Duration {
+        let now = now as f64;
+        let told = (reported >= Duration::from_millis(1)).then_some(now + reported.as_nanos() as f64);
+        let at = match (self.next_at, told) {
+            (Some(expected), Some(told)) if (told - expected).abs() < Self::JUMP => expected + (told - expected) * Self::FOLLOW,
+            (_, Some(told)) => told,
+            (Some(expected), None) => expected.max(now),
+            (None, None) => now + Self::GUESS,
+        };
+        self.next_at = Some(at + frames as f64 * 1e9 / self.rate as f64);
+        Duration::from_nanos((at - now).max(0.0) as u64)
+    }
+}
+
 #[cfg(feature = "audio-output")]
 mod cpal_output {
     use std::sync::mpsc;
@@ -441,15 +479,25 @@ mod cpal_output {
                 log::debug!("audio output hiccup: {e}");
             }
         };
-        // How long until this callback's buffer reaches the speaker.
-        let delay = |info: &cpal::OutputCallbackInfo| {
+        // How long until this callback's buffer (of `samples` samples) reaches the speaker.
+        #[cfg(not(target_os = "android"))]
+        let delay = |info: &cpal::OutputCallbackInfo, _samples: usize| {
             let ts = info.timestamp();
             Some(ts.playback.duration_since(ts.callback))
+        };
+        #[cfg(target_os = "android")]
+        let mut delay = {
+            let mut filter = super::DelayFilter::new(config.sample_rate);
+            let channels = config.channels.max(1) as usize;
+            move |info: &cpal::OutputCallbackInfo, samples: usize| {
+                let ts = info.timestamp();
+                Some(filter.next(now_ns(), ts.playback.duration_since(ts.callback), samples / channels))
+            }
         };
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => device.build_output_stream(
                 config,
-                move |data: &mut [f32], info| renderer.render_at(data, delay(info)),
+                move |data: &mut [f32], info| renderer.render_at(data, delay(info, data.len())),
                 on_error,
                 None,
             ),
@@ -458,7 +506,7 @@ mod cpal_output {
                 device.build_output_stream(
                     config,
                     move |data: &mut [i16], info| {
-                        conv.render_into(&mut renderer, data, delay(info), |s| (s * i16::MAX as f32) as i16)
+                        conv.render_into(&mut renderer, data, delay(info, data.len()), |s| (s * i16::MAX as f32) as i16)
                     },
                     on_error,
                     None,
@@ -469,7 +517,7 @@ mod cpal_output {
                 device.build_output_stream(
                     config,
                     move |data: &mut [u16], info| {
-                        conv.render_into(&mut renderer, data, delay(info), |s| ((s + 1.0) * 0.5 * u16::MAX as f32) as u16)
+                        conv.render_into(&mut renderer, data, delay(info, data.len()), |s| ((s + 1.0) * 0.5 * u16::MAX as f32) as u16)
                     },
                     on_error,
                     None,
@@ -526,6 +574,25 @@ pub(crate) fn push_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_delays_are_smoothed_and_never_zero() {
+        let mut f = DelayFilter::new(48_000);
+        let ms = |v: f64| Duration::from_nanos((v * 1e6) as u64);
+        // Nothing known yet: a guess, and the next buffer right behind it.
+        assert_eq!(f.next(0, ms(0.0), 960), ms(100.0));
+        assert_eq!(f.next(0, ms(0.0), 960), ms(120.0));
+        // Reports 20 ms apart for buffers 20 ms apart, some a buffer off: the result is steady.
+        for i in 0..200u64 {
+            let wobble = if i % 3 == 0 { 20.0 } else { 0.0 };
+            let d = f.next(i * 20_000_000, ms(100.0 - wobble), 960).as_secs_f64() * 1000.0;
+            assert!(i < 60 || (90.0..97.0).contains(&d), "buffer {i}: {d} ms");
+        }
+        // Bluetooth headphones connect.
+        let d = f.next(200 * 20_000_000, ms(300.0), 960);
+        assert_eq!(d, ms(300.0));
+    }
+
 
     fn attached() -> (Arc<NullOutput>, OpenedOutput, Arc<Volume>) {
         let null = NullOutput::new(1000, 2);

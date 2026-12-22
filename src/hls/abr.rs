@@ -7,7 +7,7 @@ use std::time::Duration;
 const SAFETY: f64 = 0.7;
 /// Switching up needs this much headroom over the next variant's bitrate...
 const UP_HEADROOM: f64 = 1.4;
-/// ...for this many consecutive downloads.
+/// ...for this many consecutive downloads, once playback has settled.
 const UP_SAMPLES: usize = 3;
 /// A first download smaller than this is too short to time.
 const MIN_PROBE_BYTES: u64 = 16 * 1024;
@@ -45,11 +45,15 @@ pub(crate) struct Abr {
     slow: Ewma,
     /// The latest estimates, for the "sustained surplus" rule.
     recent: VecDeque<f64>,
+    /// Still finding the right variant: nothing has been too much yet, so one good download is
+    /// enough to go up. (The first ones are small and mostly waiting, which makes the estimate
+    /// too low rather than too high.)
+    starting: bool,
 }
 
 impl Abr {
     pub fn new(bitrates: Vec<u64>) -> Self {
-        Self { bitrates, fast: Ewma::new(2.0), slow: Ewma::new(5.0), recent: VecDeque::new() }
+        Self { bitrates, fast: Ewma::new(2.0), slow: Ewma::new(5.0), recent: VecDeque::new(), starting: true }
     }
 
     /// Bits per second, if anything was measured.
@@ -84,15 +88,19 @@ impl Abr {
             let pick = best_within(&self.bitrates, SAFETY * estimate, blacklist).unwrap_or(current);
             if pick != current {
                 self.recent.clear();
+                self.starting = false;
             }
             return pick;
         }
-        // One step up: the next higher bitrate that may be used.
-        let next = (0..self.bitrates.len()).filter(|&i| allowed(i) && rate(i) > rate(current)).min_by_key(|&i| rate(i));
+        // Up to the highest bitrate every recent estimate had room for: masters may list a dozen
+        // variants, many alike, and climbing them one by one takes minutes.
+        let needed = if self.starting { 1 } else { UP_SAMPLES };
+        let sustained = self.recent.iter().rev().take(needed).fold(f64::INFINITY, |a, &b| a.min(b));
+        let next = (0..self.bitrates.len()).filter(|&i| allowed(i) && UP_HEADROOM * rate(i) as f64 <= sustained).max_by_key(|&i| rate(i));
         if let Some(next) = next
+            && rate(next) > rate(current)
             && buffer >= segment * 2
-            && self.recent.len() >= UP_SAMPLES
-            && self.recent.iter().all(|&e| e >= UP_HEADROOM * rate(next) as f64)
+            && self.recent.len() >= needed
         {
             self.recent.clear();
             return next;
@@ -153,13 +161,25 @@ mod tests {
     }
 
     #[test]
-    fn up_one_step_only_after_sustained_surplus_and_buffer() {
+    fn the_start_goes_straight_to_what_fits() {
         let mut abr = Abr::new(RATES.to_vec());
-        feed(&mut abr, 10_000_000, 2);
-        assert_eq!(abr.choose(0, secs(20.0), secs(4.0), &[false; 3]), 0, "2 samples are not enough");
         feed(&mut abr, 10_000_000, 1);
         assert_eq!(abr.choose(0, secs(4.0), secs(4.0), &[false; 3]), 0, "buffer under 2 segments");
-        assert_eq!(abr.choose(0, secs(20.0), secs(4.0), &[false; 3]), 1, "one step at a time");
+        assert_eq!(abr.choose(0, secs(8.0), secs(4.0), &[false; 3]), 2, "past the middle one");
+        let mut abr = Abr::new(RATES.to_vec());
+        feed(&mut abr, 10_000_000, 1);
+        assert_eq!(abr.choose(0, secs(8.0), secs(4.0), &[false, false, true]), 1, "but not to one that can't play");
+    }
+
+    #[test]
+    fn once_settled_up_only_after_a_sustained_surplus() {
+        let mut abr = Abr::new(RATES.to_vec());
+        feed(&mut abr, 1_000_000, 1);
+        assert_eq!(abr.choose(2, secs(20.0), secs(4.0), &[false; 3]), 0, "too much: settled");
+        feed(&mut abr, 40_000_000, 2);
+        assert_eq!(abr.choose(0, secs(20.0), secs(4.0), &[false; 3]), 0, "2 good downloads are not enough");
+        feed(&mut abr, 40_000_000, 1);
+        assert_eq!(abr.choose(0, secs(20.0), secs(4.0), &[false; 3]), 2, "as far as all three allow");
     }
 
     #[test]

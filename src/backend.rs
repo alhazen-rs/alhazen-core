@@ -64,7 +64,9 @@ impl Registry {
         if crate::vaapi::available() {
             r.register(Arc::new(crate::vaapi::VaapiBackend::new(prefer_hardware)));
         }
-        #[cfg(not(any(all(windows, feature = "media-foundation"), all(target_os = "linux", any(feature = "nvdec", feature = "vaapi")), all(target_os = "macos", feature = "videotoolbox"))))]
+        #[cfg(all(target_os = "android", feature = "mediacodec"))]
+        r.register(Arc::new(crate::mediacodec::MediaCodecBackend::new(prefer_hardware)));
+        #[cfg(not(any(all(windows, feature = "media-foundation"), all(target_os = "android", feature = "mediacodec"), all(target_os = "linux", any(feature = "nvdec", feature = "vaapi")), all(target_os = "macos", feature = "videotoolbox"))))]
         let _ = prefer_hardware;
         #[cfg(feature = "native")]
         r.register(Arc::new(NativeBackend));
@@ -132,6 +134,12 @@ impl Registry {
             }
         }
         Err(last_err.unwrap_or(Error::UnsupportedContainer))
+    }
+
+    /// The backend that gets to decode this video stream first.
+    #[cfg(feature = "hls")]
+    pub(crate) fn preferred(&self, stream: &StreamInfo) -> Option<&'static str> {
+        self.ordered(None).iter().find(|b| b.supports_video(stream)).map(|b| b.name())
     }
 
     /// Whether some backend can decode `stream` (by its codec; the stream may not be open yet).

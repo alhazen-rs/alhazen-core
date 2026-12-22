@@ -814,6 +814,26 @@ impl Player {
         last.clone()
     }
 
+    /// The frame to have on the screen `ahead` from now, and when it is due there: for renderers
+    /// that hand frames to a compositor with a time to show them at (Android's
+    /// `mediacodec::Presenter`), or that know how long theirs takes. Otherwise as
+    /// `current_frame`; use one or the other. Frames come one per call, so call it until the same
+    /// one comes back. One that is late, or was given before, is due now.
+    pub fn upcoming_frame(&self, ahead: Duration) -> Option<(VideoFrame, std::time::Instant)> {
+        let mut last = self.shared.last_frame.lock().unwrap();
+        let speed = f64::from_bits(self.shared.speed.load(Ordering::SeqCst)).max(0.01);
+        let playing = self.state() == PlayerState::Playing && !self.shared.clock.is_paused();
+        let (clock, now) = (self.shared.clock.now(), std::time::Instant::now());
+        let until = if playing { clock + ahead.mul_f64(speed) } else { clock };
+        if let Some(f) = self.shared.queue.frame_by(clock, until) {
+            *last = Some(f);
+        }
+        last.clone().map(|f| {
+            let due = now + f.pts().saturating_sub(clock).div_f64(speed);
+            (f, due)
+        })
+    }
+
     /// Event stream. Intended for a single consumer.
     pub fn events(&self) -> Receiver<PlayerEvent> {
         self.events.clone()
