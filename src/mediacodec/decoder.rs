@@ -2,10 +2,12 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::CStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::codec::{Codec, Format, Output, mime, software};
 use super::picture::{self, Crop, Layout};
+use super::surface::{self, Reader};
 use super::sys::FLAG_END_OF_STREAM;
 use crate::color::{ColorInfo, ColorMatrix, StreamColor, Transfer};
 use crate::decode::{DecodedFrame, PixelLayout, VideoDecoder, YuvFrame};
@@ -32,7 +34,10 @@ struct Out {
 }
 
 pub struct MediaCodecVideoDecoder {
+    /// Before `reader`: the codec draws into its window.
     codec: Codec,
+    /// Pictures stay in GPU memory (`OutputPrefs::native`) and come from here.
+    reader: Option<Arc<Reader>>,
     mime: &'static CStr,
     deep: bool,
     /// The decoder to turn to if the first fails before its first picture.
@@ -71,21 +76,25 @@ fn silent() -> Error {
 
 /// A started decoder: asked for 10-bit output when `deep`, which one that can't give it answers
 /// with 8-bit.
-fn open(mime: &CStr, name: Option<&CStr>, stream: &StreamInfo, deep: bool) -> Result<Codec> {
+fn open(mime: &CStr, name: Option<&CStr>, stream: &StreamInfo, deep: bool, reader: Option<&Arc<Reader>>) -> Result<Codec> {
     let (w, h) = (stream.width.max(16) as i32, stream.height.max(16) as i32);
     let start = |color_format: i32| -> Result<Codec> {
         let mut f = Format::new()?;
         f.set_string(c"mime", mime);
         f.set(c"width", w);
         f.set(c"height", h);
-        f.set(c"color-format", color_format);
+        if reader.is_none() {
+            f.set(c"color-format", color_format);
+        }
         // Room for the largest keyframe: half the raw picture, as no real stream reaches.
         f.set(c"max-input-size", (w.saturating_mul(h) / 4 * 3).max(1 << 20));
         let mut codec = Codec::new(mime, name)?;
-        codec.start(&f)?;
+        // SAFETY: the reader's window lives as long as it, and the decoder keeps both.
+        unsafe { codec.start(&f, reader.map_or(std::ptr::null_mut(), |r| r.window()))? };
         Ok(codec)
     };
-    if deep {
+    // Drawing into a surface, the decoder picks the layout itself, 10-bit ones included.
+    if deep && reader.is_none() {
         match start(picture::P010) {
             Ok(c) => return Ok(c),
             Err(e) => log::info!("MediaCodec: no 10-bit output ({e}); asking for 8-bit"),
@@ -106,8 +115,9 @@ impl MediaCodecVideoDecoder {
             _ => None,
         };
         let deep = profile::format(stream).is_some_and(|f| f.bit_depth > 8);
+        let reader = if prefs.native && surface::available() { Some(Reader::new(stream.width, stream.height)?) } else { None };
         Ok(Self {
-            codec: open(mime, None, stream, deep)?,
+            codec: open(mime, None, stream, deep, reader.as_ref())?,
             mime,
             deep,
             // Android's software decoders of these are 8-bit only.
@@ -118,6 +128,7 @@ impl MediaCodecVideoDecoder {
             stream: stream.clone(),
             signalled: StreamColor::of(stream),
             annexb,
+            reader,
             ten_bit: prefs.ten_bit,
             out: None,
             ready: VecDeque::new(),
@@ -202,7 +213,7 @@ impl MediaCodecVideoDecoder {
     fn turn_to_second(&mut self, why: Error) -> Result<()> {
         let (Some(name), Some(packets)) = (self.second.take(), self.unproven.take()) else { return Err(why) };
         log::info!("{} can't decode this ({why}); using {}", self.name().unwrap_or("MediaCodec".into()), name.to_string_lossy());
-        self.codec = open(self.mime, Some(name), &self.stream, self.deep)?;
+        self.codec = open(self.mime, Some(name), &self.stream, self.deep, self.reader.as_ref())?;
         self.out = None;
         for (data, us) in packets {
             self.queue(&data, us, 0)?;
@@ -214,14 +225,18 @@ impl MediaCodecVideoDecoder {
     }
 
     fn pull_from(&mut self, timeout_us: i64) -> Result<bool> {
-        let Self { codec, out, ready, pts, ten_bit, .. } = self;
-        let output = codec.output(timeout_us, |data, us| {
+        let Self { codec, out, ready, pts, ten_bit, reader, .. } = self;
+        let output = codec.output(timeout_us, reader.is_some(), |data, us| {
             let out = out.as_ref().ok_or_else(|| Error::Decode("MediaCodec: a picture before its format".into()))?;
-            let layout = out.layout.as_ref().map_err(|e| Error::Decode(e.to_string()))?;
-            let (planes, bit_depth, strides) = picture::read(data, layout, &out.crop, *ten_bit)?;
             let exact = pts.remove(&us).unwrap_or(Duration::from_micros(us.max(0) as u64));
             // Pictures come in display order: earlier timestamps left were never shown.
             *pts = pts.split_off(&us);
+            if let Some(reader) = reader {
+                ready.push_back(DecodedFrame::Native(reader.next(out.crop, out.color, exact)?));
+                return Ok(());
+            }
+            let layout = out.layout.as_ref().map_err(|e| Error::Decode(e.to_string()))?;
+            let (planes, bit_depth, strides) = picture::read(data, layout, &out.crop, *ten_bit)?;
             ready.push_back(DecodedFrame::Yuv(YuvFrame {
                 width: out.crop.width as u32,
                 height: out.crop.height as u32,
@@ -296,7 +311,7 @@ impl VideoDecoder for MediaCodecVideoDecoder {
                 return Err(Error::Unsupported("VP9 other than 4:2:0 by MediaCodec"));
             }
             if head & 0x10 != 0 {
-                self.codec = open(self.mime, None, &self.stream, true)?;
+                self.codec = open(self.mime, None, &self.stream, true, self.reader.as_ref())?;
             }
         }
         let us = packet.pts.as_micros() as i64;

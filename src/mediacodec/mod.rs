@@ -10,12 +10,16 @@ mod codec;
 #[cfg(all(target_os = "android", feature = "mediacodec"))]
 mod decoder;
 #[cfg(all(target_os = "android", feature = "mediacodec"))]
+mod surface;
+#[cfg(all(target_os = "android", feature = "mediacodec"))]
 mod sys;
 
 #[cfg(all(target_os = "android", feature = "mediacodec"))]
 pub use backend::MediaCodecBackend;
 #[cfg(all(target_os = "android", feature = "mediacodec"))]
 pub use decoder::MediaCodecVideoDecoder;
+#[cfg(all(target_os = "android", feature = "mediacodec"))]
+pub use surface::{NativeFrame, Presenter};
 
 /// Whether a decoder is Android's own software one, by its name (MediaCodec says no more to
 /// native code): `OMX.google.*` and `c2.android.*`, or a vendor's that calls itself software.

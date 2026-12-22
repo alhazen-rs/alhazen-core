@@ -298,7 +298,7 @@ fn send_waiting(shared: &Shared, tx: &Sender<Msg>, commands: &Receiver<Command>,
 }
 
 /// Backends that always decode on the GPU: never replaced for being too slow.
-const HARDWARE: [&str; 2] = ["nvdec", "videotoolbox"];
+const HARDWARE: [&str; 3] = ["nvdec", "videotoolbox", "mediacodec"];
 
 struct DecodeLoop {
     decoder: Box<dyn VideoDecoder>,
@@ -632,12 +632,15 @@ impl DecodeLoop {
                 shared.set_conversion("gpu");
                 return self.queue(shared, VideoFrame::Bgra { width, height, bgra, pts }, start);
             }
-            #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+            #[cfg(any(all(target_os = "macos", feature = "videotoolbox"), all(target_os = "android", feature = "mediacodec")))]
             DecodedFrame::Native(n) if shared.frame_formats.contains(&FrameFormat::Native) => {
                 *shared.hdr.lock().unwrap() = n.color.transfer;
                 shared.set_conversion("zero-copy");
                 return self.queue(shared, VideoFrame::Native(n), start);
             }
+            // Asked for with `OutputPrefs::native`, which follows the app's formats.
+            #[cfg(all(target_os = "android", feature = "mediacodec"))]
+            DecodedFrame::Native(_) => return self.on_decode_error(shared, Error::Decode("a native picture the app didn't ask for".into())),
             #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
             DecodedFrame::Native(n) => match n.to_yuv() {
                 Ok(f) => f,

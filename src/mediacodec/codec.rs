@@ -158,10 +158,14 @@ impl Codec {
         }
     }
 
-    pub fn start(&mut self, format: &Format) -> Result<()> {
-        // SAFETY: live objects; no surface and no DRM.
+    /// Starts decoding into buffers, or into `window` when it isn't null.
+    ///
+    /// # Safety
+    /// `window` is null or an `ANativeWindow` that outlives this codec.
+    pub unsafe fn start(&mut self, format: &Format, window: *mut std::ffi::c_void) -> Result<()> {
+        // SAFETY: live objects, by this function's contract too; no DRM.
         unsafe {
-            check((self.api.configure)(self.raw, format.raw, std::ptr::null_mut(), std::ptr::null_mut(), 0), "configure")?;
+            check((self.api.configure)(self.raw, format.raw, window, std::ptr::null_mut(), 0), "configure")?;
             check((self.api.start)(self.raw), "start")?;
         }
         self.started = true;
@@ -196,8 +200,9 @@ impl Codec {
     }
 
     /// Takes the next output, waiting up to `timeout_us`; a picture's bytes and timestamp go to
-    /// `read` before the buffer is given back.
-    pub fn output(&mut self, timeout_us: i64, read: impl FnOnce(&[u8], i64) -> Result<()>) -> Result<Output> {
+    /// `read` before the buffer is given back. With `render` it goes to the window first, and
+    /// `read` gets no bytes.
+    pub fn output(&mut self, timeout_us: i64, render: bool, read: impl FnOnce(&[u8], i64) -> Result<()>) -> Result<Output> {
         let mut info = BufferInfo::default();
         // SAFETY: a live, started codec; `info` outlives the call.
         let index = unsafe { (self.api.dequeue_output)(self.raw, &mut info, timeout_us) };
@@ -207,21 +212,31 @@ impl Codec {
             _ => {}
         }
         let Ok(index) = usize::try_from(index) else { return Err(Error::Decode(format!("MediaCodec: decoding failed ({index})"))) };
+        let end = info.flags & sys::FLAG_END_OF_STREAM != 0;
+        let picture = info.size > 0 && info.flags & sys::FLAG_CODEC_CONFIG == 0;
+        if render {
+            // SAFETY: dequeued above, and not used again.
+            check(unsafe { (self.api.release_output)(self.raw, index, picture) }, "render output")?;
+            if picture {
+                read(&[], info.presentation_time_us)?;
+            }
+            return Ok(Output::Buffer { end });
+        }
         let mut result = Ok(());
-        if info.size > 0 && info.flags & sys::FLAG_CODEC_CONFIG == 0 {
+        if picture {
             let mut len = 0;
             // SAFETY: the buffer is ours until it is released below; `len` is its size.
             let data = unsafe {
                 let p = (self.api.output_buffer)(self.raw, index, &mut len);
                 if p.is_null() { &[][..] } else { std::slice::from_raw_parts(p, len) }
             };
-            let end = (info.offset.max(0) as usize + info.size as usize).min(len);
-            result = read(&data[(info.offset.max(0) as usize).min(end)..end], info.presentation_time_us);
+            let last = (info.offset.max(0) as usize + info.size as usize).min(len);
+            result = read(&data[(info.offset.max(0) as usize).min(last)..last], info.presentation_time_us);
         }
         // SAFETY: dequeued above; its bytes are no longer referenced.
         check(unsafe { (self.api.release_output)(self.raw, index, false) }, "release output")?;
         result?;
-        Ok(Output::Buffer { end: info.flags & sys::FLAG_END_OF_STREAM != 0 })
+        Ok(Output::Buffer { end })
     }
 
     fn output_format(&self) -> Result<Format> {
