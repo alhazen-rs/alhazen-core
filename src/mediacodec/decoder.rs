@@ -211,7 +211,12 @@ impl MediaCodecVideoDecoder {
 
     /// The first decoder failed before showing anything: everything so far goes to the second.
     fn turn_to_second(&mut self, why: Error) -> Result<()> {
-        let (Some(name), Some(packets)) = (self.second.take(), self.unproven.take()) else { return Err(why) };
+        let (Some(name), Some(packets)) = (self.second.take(), self.unproven.take()) else {
+            // MediaCodec gives no reason, but failing on the very first pictures it means the
+            // hardware lacks this kind of video, and trying again won't help.
+            log::warn!("{}: {why}", self.name().unwrap_or("MediaCodec".into()));
+            return Err(Error::Unsupported("this video by the device's decoder"));
+        };
         log::info!("{} can't decode this ({why}); using {}", self.name().unwrap_or("MediaCodec".into()), name.to_string_lossy());
         self.codec = open(self.mime, Some(name), &self.stream, self.deep, self.reader.as_ref())?;
         self.out = None;
@@ -377,7 +382,16 @@ impl VideoDecoder for MediaCodecVideoDecoder {
         if std::mem::take(&mut self.fed)
             && let Err(e) = self.codec.flush()
         {
-            log::warn!("{e}");
+            // After an error, or when the system took the decoder back for another app, only a
+            // new one helps.
+            log::info!("{e}; opening the decoder again");
+            match open(self.mime, None, &self.stream, self.deep, self.reader.as_ref()) {
+                Ok(codec) => {
+                    self.codec = codec;
+                    self.out = None;
+                }
+                Err(e) => log::warn!("{e}"),
+            }
         }
     }
 }

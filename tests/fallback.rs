@@ -193,3 +193,59 @@ fn decoder_that_fell_behind_the_sound_is_replaced() {
     assert_eq!((slow.load(Ordering::SeqCst), fast.load(Ordering::SeqCst)), (1, 1));
     assert!(events.try_iter().any(|e| matches!(e, PlayerEvent::Warning(w) if w.contains("switching to fast"))));
 }
+
+/// Claims AV1 and can't decode it: `error` for every packet.
+struct Broken(fn() -> alhazen_core::Error);
+
+struct BrokenDecoder(fn() -> alhazen_core::Error);
+
+impl VideoDecoder for BrokenDecoder {
+    fn send_packet(&mut self, _: &Packet) -> Result<()> {
+        Err((self.0)())
+    }
+    fn receive_frame(&mut self) -> Result<Option<DecodedFrame>> {
+        Ok(None)
+    }
+    fn flush(&mut self) {}
+}
+
+impl Backend for Broken {
+    fn name(&self) -> &'static str {
+        "broken"
+    }
+    fn priority(&self) -> i32 {
+        0
+    }
+    fn supports_container(&self, f: ContainerFormat) -> bool {
+        NativeBackend.supports_container(f)
+    }
+    fn open_demuxer(&self, f: ContainerFormat, s: Box<dyn MediaSource>) -> Result<Box<dyn Demuxer>> {
+        NativeBackend.open_demuxer(f, s)
+    }
+    fn supports_video(&self, s: &StreamInfo) -> bool {
+        s.codec == Codec::Av1
+    }
+    fn open_video_decoder(&self, _: &StreamInfo, _: usize, _: alhazen_core::OutputPrefs) -> Result<Box<dyn VideoDecoder>> {
+        Ok(Box::new(BrokenDecoder(self.0)))
+    }
+}
+
+/// A video no decoder can take must not look like one that played to its end. The fixture has
+/// two keyframes: fewer than the errors a damaged stream is allowed.
+#[test]
+fn a_video_nothing_can_decode_is_an_error() {
+    let errors: [fn() -> alhazen_core::Error; 2] =
+        [|| alhazen_core::Error::Unsupported("this video"), || alhazen_core::Error::Decode("no reason given".into())];
+    for error in errors {
+        let mut registry = Registry::empty();
+        registry.register(Arc::new(Broken(error)));
+        let source = Source::parse(&format!("{}/tests/fixtures/av1.webm", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let config = PlayerConfig { registry: Some(Arc::new(registry)), audio_output: AudioOutputConfig::Disabled, autoplay: true, ..Default::default() };
+        let player = Player::open(source, config).unwrap();
+        let start = Instant::now();
+        while !matches!(player.state(), PlayerState::Error(_) | PlayerState::Ended) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(player.state(), PlayerState::Error(_)), "{}: {:?}", error(), player.state());
+    }
+}

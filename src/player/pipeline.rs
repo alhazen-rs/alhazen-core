@@ -414,7 +414,9 @@ impl DecodeLoop {
             self.errors = 0;
             return true;
         }
-        if self.errors >= MAX_DECODE_ERRORS {
+        // Trying again helps with damaged data, not with a video this decoder doesn't do at all.
+        let hopeless = !self.decoded_any && matches!(e, Error::Unsupported(_));
+        if self.errors >= MAX_DECODE_ERRORS || hopeless {
             shared.fail(e);
             return false;
         }
@@ -582,6 +584,11 @@ impl DecodeLoop {
         crate::player::Diag::set(&shared.diag.video, 4, self.last_shown.unwrap_or_default());
         self.decoder.send_eof();
         if !self.drain(shared) {
+            return false;
+        }
+        if self.errors > 0 && !self.decoded_any {
+            // Short enough to end before the third error: still nothing was ever shown.
+            shared.fail(Error::Decode("none of this video could be decoded".into()));
             return false;
         }
         self.target = None;
