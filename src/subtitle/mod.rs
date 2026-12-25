@@ -13,8 +13,11 @@
 //! ```
 
 mod ass;
+mod packet;
 mod srt;
 mod vtt;
+
+pub use packet::{EmbeddedSubtitleTrack, SubtitleTrackInfo, decode_packet, extract_track, extract_tracks};
 
 use std::borrow::Cow;
 use std::fmt;
@@ -206,6 +209,41 @@ impl SubtitleTrack {
         Self::from_ass(&decode_text(bytes))
     }
 
+    /// An empty subtitle track ready for incremental [`Self::push_cue`] updates (used for
+    /// container-embedded tracks and streaming subtitles).
+    pub fn empty(format: Option<SubtitleFormat>) -> Self {
+        Self { format, cues: Vec::new(), latest_end: Vec::new(), skipped: Vec::new() }
+    }
+
+    /// Appends or inserts a cue while keeping the timeline index sorted for [`Self::active_at`].
+    /// Nonpositive intervals (`cue.end <= cue.start`) are ignored.
+    pub fn push_cue(&mut self, cue: SubtitleCue) {
+        if cue.end <= cue.start {
+            return;
+        }
+        if self.cues.last().is_none_or(|last| last.start <= cue.start) {
+            let latest = self.latest_end.last().copied().unwrap_or(Duration::ZERO).max(cue.end);
+            self.cues.push(cue);
+            self.latest_end.push(latest);
+            return;
+        }
+        let pos = self.cues.partition_point(|existing| existing.start <= cue.start);
+        self.cues.insert(pos, cue);
+        let mut latest = pos.checked_sub(1).map_or(Duration::ZERO, |i| self.latest_end[i]);
+        self.latest_end.insert(pos, Duration::ZERO);
+        for i in pos..self.cues.len() {
+            latest = latest.max(self.cues[i].end);
+            self.latest_end[i] = latest;
+        }
+    }
+
+    /// Removes all cues and skipped diagnostics from the track.
+    pub fn clear(&mut self) {
+        self.cues.clear();
+        self.latest_end.clear();
+        self.skipped.clear();
+    }
+
     pub(crate) fn from_parts(
         format: Option<SubtitleFormat>,
         mut cues: Vec<SubtitleCue>,
@@ -274,12 +312,10 @@ fn decode_text(bytes: &[u8]) -> Cow<'_, str> {
 }
 
 /// Normalizes `\r\n` and bare `\r` line endings to `\n`, and replaces NUL bytes with U+FFFD.
-/// Borrows without allocating when neither bare `\r` nor `\0` is present.
+/// Borrows without allocating when neither `\r` nor `\0` is present.
 pub(crate) fn normalize_line_endings(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let needs_fix = bytes.contains(&0)
-        || bytes.iter().enumerate().any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
-    if !needs_fix {
+    if !bytes.contains(&b'\r') && !bytes.contains(&0) {
         return Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len());

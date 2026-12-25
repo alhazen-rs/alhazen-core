@@ -192,7 +192,7 @@ fn parse_dialogue(value: &str, cols: EventColumns) -> DialogueResult {
     }
 }
 
-enum DialogueText {
+pub(super) enum DialogueText {
     Empty,
     NonText,
     Text(String),
@@ -204,7 +204,7 @@ enum DialogueText {
 ///   in `{comment\tag}` so every remaining `{...}` block starts with `{\`.
 /// - Tracks `\p<n>` drawing mode; lines with only vector drawings or override/comment blocks
 ///   return `NonText` so callers get real dialogue without spurious skipped errors.
-fn normalize_dialogue_text(raw: &str) -> DialogueText {
+pub(super) fn normalize_dialogue_text(raw: &str) -> DialogueText {
     if raw.is_empty() {
         return DialogueText::Empty;
     }

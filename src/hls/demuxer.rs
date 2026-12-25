@@ -426,7 +426,7 @@ impl HlsDemuxer {
                 let wanted = match raw.kind {
                     StreamKind::Video => lane.role == Role::Main,
                     StreamKind::Audio => lane.use_audio,
-                    StreamKind::Other => false,
+                    StreamKind::Subtitle | StreamKind::Other => false,
                 };
                 if !wanted {
                     continue;
@@ -537,7 +537,7 @@ impl Demuxer for HlsDemuxer {
             }
             self.update = Some(info);
         }
-        Ok(Some(Packet { stream: out.id, pts: out.pts, keyframe: out.keyframe, data: out.data, generation: 0 }))
+        Ok(Some(Packet { stream: out.id, pts: out.pts, duration: None, keyframe: out.keyframe, data: out.data, generation: 0 }))
     }
 
     fn seek(&mut self, target: Duration) -> Result<Duration> {
@@ -602,7 +602,7 @@ fn decodable(registry: &Registry, codecs: &[String]) -> bool {
         let codec = Codec::from_mp4_codec_string(c);
         let kind = match codec {
             Codec::Av1 | Codec::Vp8 | Codec::Vp9 | Codec::H264 | Codec::Hevc | Codec::ProRes => StreamKind::Video,
-            Codec::Other(_) => return true,
+            Codec::SubRip | Codec::WebVtt | Codec::Ass | Codec::Tx3g | Codec::Other(_) => return true,
             _ => StreamKind::Audio,
         };
         registry.can_decode(&StreamInfo::new(0, kind, codec))

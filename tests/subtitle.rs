@@ -3,7 +3,12 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
-use alhazen_core::subtitle::{SrtError, SubtitleCue, SubtitleError, SubtitleFormat, SubtitleTrack};
+use alhazen_core::demux::{Codec, MatroskaDemuxer};
+use alhazen_core::source::MemorySource;
+use alhazen_core::subtitle::{
+    EmbeddedSubtitleTrack, SrtError, SubtitleCue, SubtitleError, SubtitleFormat, SubtitleTrack,
+    SubtitleTrackInfo, extract_track, extract_tracks,
+};
 
 #[test]
 fn subtitle_types_are_send_and_sync() {
@@ -12,6 +17,8 @@ fn subtitle_types_are_send_and_sync() {
     assert_send_sync::<SubtitleCue>();
     assert_send_sync::<SubtitleError>();
     assert_send_sync::<SubtitleFormat>();
+    assert_send_sync::<SubtitleTrackInfo>();
+    assert_send_sync::<EmbeddedSubtitleTrack>();
 }
 
 #[test]
@@ -88,4 +95,187 @@ fn ass_auto_detection_encoding_and_plain_text_cleanup() {
     assert_eq!(track.cues().len(), 1);
     let cue = track.active_at(Duration::from_secs(2)).next().unwrap();
     assert_eq!(cue.plain_text(), "第一行\n第二行，带逗号");
+}
+
+#[test]
+fn incremental_push_cue_maintains_sorted_and_nested_index() {
+    let mut track = SubtitleTrack::empty(Some(SubtitleFormat::WebVtt));
+    // Insert out of order with nested intervals and equal starts.
+    track.push_cue(SubtitleCue { start: Duration::from_secs(2), end: Duration::from_secs(4), text: "B".into() });
+    track.push_cue(SubtitleCue { start: Duration::from_secs(1), end: Duration::from_secs(8), text: "A".into() });
+    track.push_cue(SubtitleCue { start: Duration::from_secs(2), end: Duration::from_secs(3), text: "C".into() });
+    // Nonpositive interval is ignored.
+    track.push_cue(SubtitleCue { start: Duration::from_secs(5), end: Duration::from_secs(5), text: "bad".into() });
+
+    fn at(t: &SubtitleTrack, s: u64) -> Vec<&str> {
+        t.active_at(Duration::from_secs(s)).map(|c| c.text.as_str()).collect()
+    }
+    assert_eq!(at(&track, 2), ["A", "B", "C"]);
+    assert_eq!(at(&track, 3), ["A", "B"]);
+    assert_eq!(at(&track, 5), ["A"]);
+    assert!(at(&track, 8).is_empty());
+
+    track.clear();
+    assert!(track.cues().is_empty());
+    assert!(at(&track, 2).is_empty());
+}
+
+// --- Minimal EBML / Matroska builder for pure-Rust embedded subtitle tests ---
+
+fn ebml_vint_size(n: usize) -> Vec<u8> {
+    if n < 0x7F {
+        vec![(0x80 | n) as u8]
+    } else if n < 0x3FFF {
+        vec![(0x40 | (n >> 8)) as u8, (n & 0xFF) as u8]
+    } else {
+        panic!("test element too large: {n}");
+    }
+}
+
+fn ebml_elem(id: u32, body: &[u8]) -> Vec<u8> {
+    let id_bytes = id.to_be_bytes();
+    let first_nz = id_bytes.iter().position(|&b| b != 0).unwrap_or(3);
+    let mut out = Vec::with_capacity(4 + 2 + body.len());
+    out.extend_from_slice(&id_bytes[first_nz..]);
+    out.extend_from_slice(&ebml_vint_size(body.len()));
+    out.extend_from_slice(body);
+    out
+}
+
+fn ebml_uint(id: u32, v: u64) -> Vec<u8> {
+    let bytes = v.to_be_bytes();
+    let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+    ebml_elem(id, &bytes[first_nz..])
+}
+
+fn mkv_block(track_num: u8, rel_ts: i16, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + payload.len());
+    out.push(0x80 | track_num);
+    out.extend_from_slice(&rel_ts.to_be_bytes());
+    out.push(0x00); // flags: no lacing
+    out.extend_from_slice(payload);
+    out
+}
+
+fn synthetic_mkv_with_subtitles() -> Vec<u8> {
+    let ebml_header = ebml_elem(0x1A45_DFA3, &ebml_elem(0x4282, b"matroska"));
+
+    // Info: TimestampScale = 1_000_000 ns (1 ms per tick)
+    let info = ebml_elem(0x1549_A966, &ebml_uint(0x2A_D7B1, 1_000_000));
+
+    // Track 1: S_TEXT/UTF8 (English, LanguageBCP47 overrides Language, default)
+    let mut t1 = Vec::new();
+    t1.extend_from_slice(&ebml_uint(0xD7, 1)); // TrackNumber
+    t1.extend_from_slice(&ebml_uint(0x83, 17)); // TrackType = Subtitle
+    t1.extend_from_slice(&ebml_elem(0x86, b"S_TEXT/UTF8")); // CodecID
+    t1.extend_from_slice(&ebml_elem(0x22_B59C, b"eng")); // Language
+    t1.extend_from_slice(&ebml_elem(0x22_B59D, b"en-US")); // LanguageBCP47
+    t1.extend_from_slice(&ebml_elem(0x536E, b"English")); // Name
+    t1.extend_from_slice(&ebml_uint(0x88, 1)); // FlagDefault
+    let track1 = ebml_elem(0xAE, &t1);
+
+    // Track 2: S_TEXT/ASS (Chinese, forced)
+    let mut t2 = Vec::new();
+    t2.extend_from_slice(&ebml_uint(0xD7, 2));
+    t2.extend_from_slice(&ebml_uint(0x83, 17));
+    t2.extend_from_slice(&ebml_elem(0x86, b"S_TEXT/ASS"));
+    t2.extend_from_slice(&ebml_elem(0x22_B59C, b"chi"));
+    t2.extend_from_slice(&ebml_elem(0x22_B59D, b"zh-Hans"));
+    t2.extend_from_slice(&ebml_elem(0x536E, "简体中文".as_bytes()));
+    t2.extend_from_slice(&ebml_uint(0x88, 0)); // FlagDefault = false
+    t2.extend_from_slice(&ebml_uint(0x55AA, 1)); // FlagForced = true
+    let track2 = ebml_elem(0xAE, &t2);
+
+    // Track 3: S_HDMV/PGS (Japanese bitmap track)
+    let mut t3 = Vec::new();
+    t3.extend_from_slice(&ebml_uint(0xD7, 3));
+    t3.extend_from_slice(&ebml_uint(0x83, 17));
+    t3.extend_from_slice(&ebml_elem(0x86, b"S_HDMV/PGS"));
+    t3.extend_from_slice(&ebml_elem(0x22_B59C, b"jpn"));
+    t3.extend_from_slice(&ebml_elem(0x536E, b"Japanese PGS"));
+    t3.extend_from_slice(&ebml_uint(0x88, 0));
+    let track3 = ebml_elem(0xAE, &t3);
+
+    let tracks = ebml_elem(0x1654_AE6B, &[track1, track2, track3].concat());
+
+    // Cluster starting at 1000 ms
+    let mut cluster_body = ebml_uint(0xE7, 1000);
+    // BlockGroup: Track 1 cue [1500ms, 3500ms)
+    let mut bg1 = ebml_elem(0xA1, &mkv_block(1, 500, b"<i>Hello</i>\r\nworld"));
+    bg1.extend_from_slice(&ebml_uint(0x9B, 2000)); // BlockDuration = 2000 ms
+    cluster_body.extend_from_slice(&ebml_elem(0xA0, &bg1));
+
+    // BlockGroup: Track 2 ASS vector drawing (must be skipped silently)
+    let mut bg2 = ebml_elem(0xA1, &mkv_block(2, 500, br"0,0,Signs,,0,0,0,,{\p1}m 0 0 l 20 20{\p0}"));
+    bg2.extend_from_slice(&ebml_uint(0x9B, 1000));
+    cluster_body.extend_from_slice(&ebml_elem(0xA0, &bg2));
+
+    // BlockGroup: Track 2 ASS dialogue [2000ms, 4500ms)
+    let mut bg3 = ebml_elem(
+        0xA1,
+        &mkv_block(2, 1000, "1,0,Default,,0,0,0,,{\\an8}你好，世界\\N第二行".as_bytes()),
+    );
+    bg3.extend_from_slice(&ebml_uint(0x9B, 2500));
+    cluster_body.extend_from_slice(&ebml_elem(0xA0, &bg3));
+
+    // BlockGroup: Track 3 bitmap packet (ignored by text decoder)
+    let mut bg4 = ebml_elem(0xA1, &mkv_block(3, 0, &[0x16, 0x00, 0x01]));
+    bg4.extend_from_slice(&ebml_uint(0x9B, 1000));
+    cluster_body.extend_from_slice(&ebml_elem(0xA0, &bg4));
+
+    let cluster = ebml_elem(0x1F43_B675, &cluster_body);
+    let segment = ebml_elem(0x1853_8067, &[info, tracks, cluster].concat());
+    [ebml_header, segment].concat()
+}
+
+#[test]
+fn extracts_embedded_matroska_subtitle_tracks_end_to_end() {
+    let mkv = synthetic_mkv_with_subtitles();
+    let mut demuxer = MatroskaDemuxer::open(Box::new(MemorySource::new(mkv.clone(), "sub.mkv"))).unwrap();
+
+    let tracks = extract_tracks(&mut demuxer).unwrap();
+    assert_eq!(tracks.len(), 3);
+
+    // Track 1: S_TEXT/UTF8
+    assert_eq!(tracks[0].info.id, 1);
+    assert_eq!(tracks[0].info.codec, Codec::SubRip);
+    assert_eq!(tracks[0].info.language.as_deref(), Some("en-US"));
+    assert_eq!(tracks[0].info.name.as_deref(), Some("English"));
+    assert!(tracks[0].info.default);
+    assert!(!tracks[0].info.forced);
+    assert!(tracks[0].info.is_text());
+    assert_eq!(tracks[0].track.cues().len(), 1);
+    let cue1 = tracks[0].track.active_at(Duration::from_millis(2000)).next().unwrap();
+    assert_eq!(cue1.start, Duration::from_millis(1500));
+    assert_eq!(cue1.end, Duration::from_millis(3500));
+    assert_eq!(cue1.plain_text(), "Hello\nworld");
+
+    // Track 2: S_TEXT/ASS (drawing filtered out, dialogue kept)
+    assert_eq!(tracks[1].info.id, 2);
+    assert_eq!(tracks[1].info.codec, Codec::Ass);
+    assert_eq!(tracks[1].info.language.as_deref(), Some("zh-Hans"));
+    assert_eq!(tracks[1].info.name.as_deref(), Some("简体中文"));
+    assert!(!tracks[1].info.default);
+    assert!(tracks[1].info.forced);
+    assert!(tracks[1].info.is_text());
+    assert_eq!(tracks[1].track.cues().len(), 1);
+    let cue2 = tracks[1].track.active_at(Duration::from_millis(3000)).next().unwrap();
+    assert_eq!(cue2.start, Duration::from_millis(2000));
+    assert_eq!(cue2.end, Duration::from_millis(4500));
+    assert_eq!(cue2.plain_text(), "你好，世界\n第二行");
+
+    // Track 3: S_HDMV/PGS bitmap track surfaced with metadata and empty text track
+    assert_eq!(tracks[2].info.id, 3);
+    assert_eq!(tracks[2].info.codec, Codec::Other("S_HDMV/PGS".into()));
+    assert_eq!(tracks[2].info.language.as_deref(), Some("jpn"));
+    assert_eq!(tracks[2].info.name.as_deref(), Some("Japanese PGS"));
+    assert!(!tracks[2].info.is_text());
+    assert!(tracks[2].track.cues().is_empty());
+
+    // Single-track extraction returns only the requested track.
+    let mut demuxer2 = MatroskaDemuxer::open(Box::new(MemorySource::new(mkv, "sub.mkv"))).unwrap();
+    let single = extract_track(&mut demuxer2, 2).unwrap().unwrap();
+    assert_eq!(single.info.id, 2);
+    assert_eq!(single.track.cues().len(), 1);
+    assert!(extract_track(&mut demuxer2, 99).unwrap().is_none());
 }

@@ -271,6 +271,7 @@ mod tests {
         let p = Packet {
             stream: 1,
             pts: Duration::ZERO,
+            duration: None,
             keyframe: true,
             data: vec![0xFF; 64],
             generation: 0,

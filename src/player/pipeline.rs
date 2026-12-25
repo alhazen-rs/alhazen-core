@@ -784,7 +784,7 @@ mod tests {
             current: "broken",
             speed: false, // not about speed: this decoder can't play the stream at all
         });
-        let packet = Packet { stream: 1, pts: Duration::ZERO, keyframe: true, data: vec![0], generation: 0 };
+        let packet = Packet { stream: 1, pts: Duration::ZERO, duration: None, keyframe: true, data: vec![0], generation: 0 };
         assert!(decode.on_packet(&shared, packet));
         assert!(decode.fallback.is_none(), "switched");
         assert_eq!(*shared.video_backend.lock().unwrap(), Some("spare"));
@@ -821,7 +821,7 @@ mod tests {
             current: "outgrown",
             speed: false,
         });
-        let packet = Packet { stream: 1, pts: Duration::ZERO, keyframe: false, data: vec![0], generation: 0 };
+        let packet = Packet { stream: 1, pts: Duration::ZERO, duration: None, keyframe: false, data: vec![0], generation: 0 };
         assert!(decode.on_packet(&shared, packet));
         assert!(decode.fallback.is_none(), "switched on the first such error, not after MAX_DECODE_ERRORS");
         assert_eq!(*shared.video_backend.lock().unwrap(), Some("spare"));
@@ -833,7 +833,7 @@ mod tests {
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
         let hints = Arc::new(Mutex::new(Vec::new()));
         let mut decode = DecodeLoop::new(Box::new(HintRecorder(hints.clone())), pool);
-        let packet = || Packet { stream: 1, pts: Duration::ZERO, keyframe: true, data: vec![0], generation: 0 };
+        let packet = || Packet { stream: 1, pts: Duration::ZERO, duration: None, keyframe: true, data: vec![0], generation: 0 };
         shared.max_output_size.store(crate::player::pack_size(Some((1280, 720))), Ordering::Relaxed);
         assert!(decode.on_packet(&shared, packet()));
         shared.max_output_size.store(crate::player::pack_size(None), Ordering::Relaxed);

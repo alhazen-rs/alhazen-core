@@ -14,6 +14,7 @@ struct SampleRef {
     pts: Duration,
     /// Decode time: the order samples must be read in, whatever the file layout.
     dts: Duration,
+    duration: Duration,
     keyframe: bool,
 }
 
@@ -149,10 +150,18 @@ impl Mp4Demuxer {
             // "unknown" with no kind, so read the sample entry's FourCC ourselves.
             if matches!(info.codec, Codec::Other(_))
                 && let Some(fourcc) = sample_entry_fourcc(&moov, track.track_id)
-                && let Codec::ProRes = Codec::from_mp4_codec_string(&String::from_utf8_lossy(&fourcc))
             {
-                info.codec = Codec::ProRes;
-                info.kind = StreamKind::Video;
+                match Codec::from_mp4_codec_string(&String::from_utf8_lossy(&fourcc)) {
+                    Codec::ProRes => {
+                        info.codec = Codec::ProRes;
+                        info.kind = StreamKind::Video;
+                    }
+                    c @ (Codec::Tx3g | Codec::WebVtt) => {
+                        info.codec = c;
+                        info.kind = StreamKind::Subtitle;
+                    }
+                    _ => {}
+                }
             }
             if matches!(info.codec, Codec::Other(_))
                 && let Some((fourcc, entry)) = sample_entry(&moov, track.track_id)
@@ -180,9 +189,12 @@ impl Mp4Demuxer {
                 info.kind = match handler_type(&moov, track.track_id) {
                     Some(b"soun") => StreamKind::Audio,
                     Some(b"vide") => StreamKind::Video,
+                    Some(b"sbtl") | Some(b"text") => StreamKind::Subtitle,
                     _ => StreamKind::Other,
                 };
             }
+            info.language = track_language(&moov, track.track_id);
+            info.name = track_name(&moov, track.track_id);
             if info.kind == StreamKind::Video
                 && let Some((_, entry)) = sample_entry(&moov, track.track_id)
             {
@@ -195,6 +207,7 @@ impl Mp4Demuxer {
                 size: s.size,
                 pts: ticks(s.composition_timestamp - shift, s.timescale.max(1)) + start_delay,
                 dts: ticks(s.decode_timestamp - shift, s.timescale.max(1)) + start_delay,
+                duration: ticks(s.duration as i64, s.timescale.max(1)),
                 keyframe: s.is_sync,
             });
             match info.codec {
@@ -239,7 +252,14 @@ impl Demuxer for Mp4Demuxer {
         };
         reader.seek(SeekFrom::Start(s.offset))?;
         reader.read_exact(&mut data)?;
-        Ok(Some(Packet { stream: s.stream, pts: s.pts, keyframe: s.keyframe, data, generation: 0 }))
+        Ok(Some(Packet {
+            stream: s.stream,
+            pts: s.pts,
+            duration: (!s.duration.is_zero()).then_some(s.duration),
+            keyframe: s.keyframe,
+            data,
+            generation: 0,
+        }))
     }
 
     fn seek(&mut self, target: Duration) -> Result<Duration> {
@@ -276,6 +296,7 @@ fn merge_contiguous(samples: impl Iterator<Item = SampleRef>, max_bytes: u64) ->
             && last.size + s.size <= max_bytes
         {
             last.size += s.size;
+            last.duration += s.duration;
             continue;
         }
         out.push(s);
@@ -530,10 +551,48 @@ fn trak(moov: &[u8], track_id: u32) -> Option<&[u8]> {
     })
 }
 
-/// `track_id`'s handler type (`vide`, `soun`, …) from `mdia/hdlr`.
+/// `track_id`'s handler type (`vide`, `soun`, `sbtl`, …) from `mdia/hdlr`.
 fn handler_type(moov: &[u8], track_id: u32) -> Option<&[u8; 4]> {
     let hdlr = child(child(trak(moov, track_id)?, b"mdia")?, b"hdlr")?;
     hdlr.get(8..12)?.try_into().ok()
+}
+
+/// ISO 639-2/T 3-letter language tag from `mdia/mdhd`, if present and not `"und"`.
+fn track_language(moov: &[u8], track_id: u32) -> Option<String> {
+    let mdhd = child(child(trak(moov, track_id)?, b"mdia")?, b"mdhd")?;
+    let at = if mdhd.first() == Some(&1) { 32 } else { 20 };
+    let packed = u16::from_be_bytes(mdhd.get(at..at + 2)?.try_into().ok()?);
+    let chars = [
+        ((packed >> 10) & 0x1F) as u8 + 0x60,
+        ((packed >> 5) & 0x1F) as u8 + 0x60,
+        (packed & 0x1F) as u8 + 0x60,
+    ];
+    if !chars.iter().all(u8::is_ascii_lowercase) {
+        return None;
+    }
+    let lang = std::str::from_utf8(&chars).ok()?;
+    (lang != "und").then(|| lang.to_owned())
+}
+
+/// Human-readable track name from `mdia/hdlr` (ISO-BMFF null-terminated UTF-8 or QuickTime
+/// Pascal-prefixed string).
+fn track_name(moov: &[u8], track_id: u32) -> Option<String> {
+    let hdlr = child(child(trak(moov, track_id)?, b"mdia")?, b"hdlr")?;
+    let raw = hdlr.get(24..)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let slice = if let Some(&len) = raw.first()
+        && len as usize == raw.len() - 1
+        && raw[1..].iter().all(|&b| b != 0)
+    {
+        &raw[1..]
+    } else {
+        let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        &raw[..nul]
+    };
+    let s = std::str::from_utf8(slice).ok()?.trim();
+    (!s.is_empty()).then(|| s.to_owned())
 }
 
 /// `track_id`'s first sample entry as (FourCC, payload).

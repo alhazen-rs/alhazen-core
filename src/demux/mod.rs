@@ -55,6 +55,7 @@ use crate::source::MediaSource;
 pub enum StreamKind {
     Video,
     Audio,
+    Subtitle,
     Other,
 }
 
@@ -80,6 +81,14 @@ pub enum Codec {
     Alac,
     /// Uncompressed PCM audio.
     Pcm(PcmFormat),
+    /// SubRip / UTF-8 plain text subtitles (Matroska `S_TEXT/UTF8`, `S_TEXT/ASCII`).
+    SubRip,
+    /// WebVTT subtitles (Matroska `S_TEXT/WEBVTT`, MP4 `wvtt`).
+    WebVtt,
+    /// ASS / SSA subtitles (Matroska `S_TEXT/ASS`, `S_TEXT/SSA`).
+    Ass,
+    /// 3GPP / QuickTime Timed Text subtitles (MP4 `tx3g`, `text`).
+    Tx3g,
     Other(String),
 }
 
@@ -124,6 +133,9 @@ impl Codec {
             "A_PCM/INT/LIT" => Codec::Pcm(PcmFormat::int(0, false, true)),
             "A_PCM/INT/BIG" => Codec::Pcm(PcmFormat::int(0, true, true)),
             "A_PCM/FLOAT/IEEE" => Codec::Pcm(PcmFormat::float(0, false)),
+            "S_TEXT/UTF8" | "S_TEXT/ASCII" => Codec::SubRip,
+            "S_TEXT/WEBVTT" => Codec::WebVtt,
+            "S_TEXT/ASS" | "S_TEXT/SSA" => Codec::Ass,
             id if id.starts_with("A_AAC") => Codec::Aac,
             other => Codec::Other(other.to_owned()),
         }
@@ -145,6 +157,8 @@ impl Codec {
             "ec-3" => Codec::Eac3,
             "fLaC" => Codec::Flac,
             "alac" => Codec::Alac,
+            "tx3g" | "text" => Codec::Tx3g,
+            "wvtt" => Codec::WebVtt,
             _ => Codec::Other(s.to_owned()),
         }
     }
@@ -177,6 +191,12 @@ pub struct StreamInfo {
     pub extradata: Option<Vec<u8>>,
     /// Container "default track" flag (true when the container has no such flag).
     pub default: bool,
+    /// Container "forced track" flag (e.g. forced subtitles for foreign dialogue).
+    pub forced: bool,
+    /// ISO 639 / BCP-47 language tag as signalled by the container, when present.
+    pub language: Option<String>,
+    /// Human-readable track title/name as signalled by the container, when present.
+    pub name: Option<String>,
     /// Audio only: samples per second and channel count (0 when unknown).
     pub sample_rate: u32,
     pub channels: u16,
@@ -212,6 +232,9 @@ impl StreamInfo {
             duration: None,
             extradata: None,
             default: true,
+            forced: false,
+            language: None,
+            name: None,
             sample_rate: 0,
             channels: 0,
             codec_delay: Duration::ZERO,
@@ -230,6 +253,8 @@ impl StreamInfo {
 pub struct Packet {
     pub stream: u32,
     pub pts: Duration,
+    /// Presentation duration of this packet, when the container states it (e.g. subtitle cues).
+    pub duration: Option<Duration>,
     pub keyframe: bool,
     pub data: Vec<u8>,
     /// Set by the pipeline, not the demuxer: the seek generation this packet belongs to.

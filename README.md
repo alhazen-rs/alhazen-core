@@ -204,7 +204,13 @@ unlabeled pages) and the subtitle format from content. Explicit entry points (`f
 
 Replace the displayed subtitles with the query result, clearing them when it is empty.
 Seeking and speed changes need no separate subtitle clock. The application chooses
-the file and renders the text. Embedded tracks and HLS WebVTT renditions are not yet supported.
+the file and renders the text.
+
+For container-embedded subtitle tracks (Matroska `S_TEXT/UTF8`, `S_TEXT/WEBVTT`, `S_TEXT/ASS`,
+and MP4 `tx3g`, `wvtt`), `subtitle::extract_tracks` / `extract_track` extract cues directly
+through any `Demuxer` without `ffmpeg`, while also reporting bitmap tracks (`info.is_text() ==
+false`). Single packets can also be decoded incrementally with `subtitle::decode_packet` and
+`SubtitleTrack::push_cue`. HLS WebVTT renditions are not yet supported.
 
 ## Supported formats
 

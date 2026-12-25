@@ -11,6 +11,7 @@ use crate::{Error, Result};
 
 const TRACK_TYPE_VIDEO: u64 = 1;
 const TRACK_TYPE_AUDIO: u64 = 2;
+const TRACK_TYPE_SUBTITLE: u64 = 17;
 
 pub struct MatroskaDemuxer {
     r: EbmlReader,
@@ -297,6 +298,8 @@ impl MatroskaDemuxer {
             let mut info = StreamInfo::new(0, StreamKind::Other, Codec::Other(String::new()));
             let mut default_duration = None;
             let mut bit_depth = 0u16;
+            let mut language_legacy = None;
+            let mut language_bcp47 = None;
             while self.r.position() < entry_end {
                 let c = self.header()?;
                 let size = known(c)?;
@@ -306,12 +309,35 @@ impl MatroskaDemuxer {
                         info.kind = match self.r.read_uint(size)? {
                             TRACK_TYPE_VIDEO => StreamKind::Video,
                             TRACK_TYPE_AUDIO => StreamKind::Audio,
+                            TRACK_TYPE_SUBTITLE => StreamKind::Subtitle,
                             _ => StreamKind::Other,
                         }
                     }
                     id::CODEC_ID => info.codec = Codec::from_matroska_id(&self.r.read_string(size)?),
                     id::CODEC_PRIVATE => info.extradata = Some(self.r.read_bytes(size)?),
+                    id::NAME => {
+                        let s = self.r.read_string(size)?;
+                        let s = s.trim_matches(|ch: char| ch == '\0' || ch.is_whitespace());
+                        if !s.is_empty() {
+                            info.name = Some(s.to_owned());
+                        }
+                    }
+                    id::LANGUAGE => {
+                        let s = self.r.read_string(size)?;
+                        let s = s.trim_matches(|ch: char| ch == '\0' || ch.is_whitespace());
+                        if !s.is_empty() {
+                            language_legacy = Some(s.to_owned());
+                        }
+                    }
+                    id::LANGUAGE_BCP47 => {
+                        let s = self.r.read_string(size)?;
+                        let s = s.trim_matches(|ch: char| ch == '\0' || ch.is_whitespace());
+                        if !s.is_empty() {
+                            language_bcp47 = Some(s.to_owned());
+                        }
+                    }
                     id::FLAG_DEFAULT => info.default = self.r.read_uint(size)? != 0,
+                    id::FLAG_FORCED => info.forced = self.r.read_uint(size)? != 0,
                     id::CODEC_DELAY => info.codec_delay = Duration::from_nanos(self.r.read_uint(size)?),
                     id::SEEK_PRE_ROLL => info.seek_preroll = Duration::from_nanos(self.r.read_uint(size)?),
                     id::DEFAULT_DURATION => default_duration = Some(Duration::from_nanos(self.r.read_uint(size)?)),
@@ -400,6 +426,8 @@ impl MatroskaDemuxer {
                 }
             }
             if info.id != 0 {
+                // RFC 9559: LanguageBCP47 overrides legacy ISO 639-2 Language when present.
+                info.language = language_bcp47.or(language_legacy);
                 if info.kind == StreamKind::Audio && info.channels == 0 {
                     info.channels = 1; // Matroska default
                 }
@@ -470,7 +498,7 @@ impl MatroskaDemuxer {
     }
 
     /// Parses a (Simple)Block into packets (several when laced), queued in `pending`.
-    fn queue_block(&mut self, data: Vec<u8>, keyframe_hint: Option<bool>) {
+    fn queue_block(&mut self, data: Vec<u8>, keyframe_hint: Option<bool>, block_duration: Option<Duration>) {
         let Some((track, n)) = slice_vint(&data) else { return };
         let header_len = n + 3;
         if data.len() < header_len {
@@ -490,22 +518,31 @@ impl MatroskaDemuxer {
             self.need_keyframe = false;
         }
         let pts = self.ticks_to_duration(self.cluster_ts as i64 + rel as i64);
+        let default_dur = self.default_durations.get(&track).copied();
         let lacing = (flags >> 1) & 0b11;
         if lacing == 0 {
             let mut payload = data;
             payload.drain(..header_len);
-            self.pending.push_back(Packet { stream: track, pts, keyframe, data: payload, generation: 0 });
+            self.pending.push_back(Packet {
+                stream: track,
+                pts,
+                duration: block_duration.or(default_dur),
+                keyframe,
+                data: payload,
+                generation: 0,
+            });
             return;
         }
         let Some(frames) = split_laced(lacing, &data[header_len..]) else {
             log::warn!("dropping malformed laced block on track {track}");
             return;
         };
-        let step = self.default_durations.get(&track).copied().unwrap_or_default();
+        let step = default_dur.unwrap_or_default();
         for (i, frame) in frames.into_iter().enumerate() {
             self.pending.push_back(Packet {
                 stream: track,
                 pts: pts + step * i as u32,
+                duration: default_dur,
                 keyframe,
                 data: frame.to_vec(),
                 generation: 0,
@@ -542,15 +579,16 @@ impl Demuxer for MatroskaDemuxer {
                 id::TIMESTAMP => self.cluster_ts = self.r.read_uint(known(h)?)?,
                 id::SIMPLE_BLOCK => {
                     let data = self.r.read_bytes(known(h)?)?;
-                    self.queue_block(data, None);
+                    self.queue_block(data, None, None);
                 }
                 id::BLOCK_GROUP => {
                     let end = h.data_start + known(h)?;
-                    let (mut block, mut has_reference) = (None, false);
+                    let (mut block, mut has_reference, mut block_duration) = (None, false, None);
                     while self.r.position() < end {
                         let c = self.header()?;
                         match c.id {
                             id::BLOCK => block = Some(self.r.read_bytes(known(c)?)?),
+                            id::BLOCK_DURATION => block_duration = Some(self.r.read_uint(known(c)?)?),
                             id::REFERENCE_BLOCK => {
                                 has_reference = true;
                                 self.r.skip(known(c)?)?;
@@ -559,7 +597,8 @@ impl Demuxer for MatroskaDemuxer {
                         }
                     }
                     if let Some(data) = block {
-                        self.queue_block(data, Some(!has_reference));
+                        let dur = block_duration.map(|t| self.ticks_to_duration(t as i64));
+                        self.queue_block(data, Some(!has_reference), dur);
                     }
                 }
                 _ => self.r.skip(known(h)?)?,
