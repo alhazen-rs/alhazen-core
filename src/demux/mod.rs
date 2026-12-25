@@ -265,6 +265,16 @@ pub trait Demuxer: Send {
     fn streams(&self) -> &[StreamInfo];
     /// `Ok(None)` at end of stream.
     fn next_packet(&mut self) -> Result<Option<Packet>>;
+    /// Consumes packets up to and including the next packet with this stream ID.
+    /// Indexed demuxers can skip unrelated payloads without reading them.
+    fn next_packet_for(&mut self, stream: u32) -> Result<Option<Packet>> {
+        while let Some(packet) = self.next_packet()? {
+            if packet.stream == stream {
+                return Ok(Some(packet));
+            }
+        }
+        Ok(None)
+    }
     /// Repositions so the next video packet is a keyframe at or before `target`.
     /// Returns that keyframe's timestamp (or the closest position reached).
     fn seek(&mut self, target: Duration) -> Result<Duration>;

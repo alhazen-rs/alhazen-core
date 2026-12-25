@@ -78,7 +78,12 @@ impl Mp4Demuxer {
         // The part of a video edit list's skip that re_mp4 doesn't apply (a stream-copy cut): audio
         // skips it too, and only the audio's skip beyond it is encoder priming.
         let mut video_unapplied_skip = Duration::ZERO;
-        for track in mp4.tracks().values() {
+        // The map is sorted by track ID. Stream indices follow the trak boxes instead.
+        if mp4.moov.traks.len() != mp4.tracks().len() {
+            return Err(Error::Demux("mp4: duplicate track id".into()));
+        }
+        for trak in &mp4.moov.traks {
+            let track = mp4.tracks().get(&trak.tkhd.track_id).ok_or_else(|| Error::Demux("mp4: missing track".into()))?;
             let kind = match track.kind {
                 Some(re_mp4::TrackKind::Video) => StreamKind::Video,
                 Some(re_mp4::TrackKind::Audio) => StreamKind::Audio,
@@ -89,7 +94,6 @@ impl Mp4Demuxer {
                 .map(|s| Codec::from_mp4_codec_string(&s))
                 .unwrap_or_else(|| Codec::Other("unknown".into()));
             let timescale = track.timescale.max(1);
-            let trak = track.trak(&mp4);
             let edit_skip = trak.edts.as_ref().and_then(|e| e.elst.as_ref()).and_then(|elst| {
                 leading_skip(elst.entries.iter().map(|e| e.media_time))
             });
@@ -238,6 +242,14 @@ impl Demuxer for Mp4Demuxer {
 
     fn metadata(&self) -> Option<&Metadata> {
         self.metadata.as_ref()
+    }
+
+    fn next_packet_for(&mut self, stream: u32) -> Result<Option<Packet>> {
+        // The index is in memory. Avoid reading every video frame for a subtitle scan.
+        while self.samples.get(self.cursor).is_some_and(|s| s.stream != stream) {
+            self.cursor += 1;
+        }
+        self.next_packet()
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {

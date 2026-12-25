@@ -171,11 +171,9 @@ pub fn extract_track(demuxer: &mut dyn Demuxer, track_id: u32) -> Result<Option<
         return Ok(Some(EmbeddedSubtitleTrack { info, track }));
     }
 
-    while let Some(packet) = demuxer.next_packet()? {
-        if packet.stream == track_id {
-            for cue in decode_packet(&info.codec, &packet) {
-                track.push_cue(cue);
-            }
+    while let Some(packet) = demuxer.next_packet_for(track_id)? {
+        for cue in decode_packet(&info.codec, &packet) {
+            track.push_cue(cue);
         }
     }
 

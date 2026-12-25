@@ -306,3 +306,52 @@ fn hls_vtt_assembler_public_api_handles_utf8_bom_and_dedup() {
     let cue2 = track.active_at(Duration::from_secs(9)).next().unwrap();
     assert_eq!(cue2.text, "Next");
 }
+
+#[cfg(feature = "native")]
+#[test]
+fn mp4_streams_keep_container_order_even_when_track_ids_decrease() {
+    use alhazen_core::demux::{Demuxer, Mp4Demuxer};
+
+    // Synthetic tx3g tracks with a one-second cue followed by a clearing sample.
+    let bytes = include_bytes!("fixtures/text_tracks.mp4").to_vec();
+    let open = || Mp4Demuxer::open(Box::new(MemorySource::new(bytes.clone(), "text.mp4"))).unwrap();
+    let mut demuxer = open();
+    let ids: Vec<_> = demuxer.streams().iter().map(|s| s.id).collect();
+    assert_eq!(ids, [42, 7]);
+    for (id, text) in [(42, "First"), (7, "Second")] {
+        let track = extract_track(&mut open(), id).unwrap().unwrap().track;
+        assert_eq!(track.cues().len(), 1);
+        assert_eq!(track.cues()[0].text, text);
+        assert_eq!(track.cues()[0].end, Duration::from_secs(1));
+    }
+    let tracks = extract_tracks(&mut demuxer).unwrap();
+    assert_eq!(tracks[0].info.id, 42);
+    assert_eq!(tracks[1].info.id, 7);
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn mp4_extraction_skips_unrelated_payloads() {
+    use alhazen_core::demux::Mp4Demuxer;
+
+    let mut bytes = include_bytes!("fixtures/text_tracks.mp4").to_vec();
+    // Put the first track's only chunk beyond EOF. Reading the second track must
+    // not touch its sibling's payload, even when their timestamps coincide.
+    let offset = bytes.windows(4).position(|s| s == b"stco").unwrap() + 12;
+    bytes[offset..offset + 4].copy_from_slice(&1_000_000u32.to_be_bytes());
+    let open = || Mp4Demuxer::open(Box::new(MemorySource::new(bytes.clone(), "text.mp4"))).unwrap();
+    assert!(extract_track(&mut open(), 42).is_err());
+    let second = extract_track(&mut open(), 7).unwrap().unwrap();
+    assert_eq!(second.track.cues()[0].text, "Second");
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn mp4_duplicate_track_ids_are_ambiguous() {
+    use alhazen_core::demux::Mp4Demuxer;
+
+    let mut bytes = include_bytes!("fixtures/text_tracks.mp4").to_vec();
+    let id = bytes.windows(4).rposition(|s| s == b"tkhd").unwrap() + 16;
+    bytes[id..id + 4].copy_from_slice(&42u32.to_be_bytes());
+    assert!(Mp4Demuxer::open(Box::new(MemorySource::new(bytes, "duplicate.mp4"))).is_err());
+}

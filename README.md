@@ -211,7 +211,10 @@ and MP4 `tx3g`, `wvtt`), `subtitle::extract_tracks` / `extract_track` extract cu
 through any `Demuxer` without `ffmpeg`, while also reporting bitmap tracks (`info.is_text() ==
 false`). Single packets can also be decoded incrementally with `subtitle::decode_packet` and
 `SubtitleTrack::push_cue`. Extracting text consumes the demuxer through EOF. Use a separate
-reader for playback and perform extraction off the UI thread.
+reader for playback and perform extraction off the UI thread. For Matroska and MP4,
+`streams()` follows container order. Pass the selected stream's `id` to `extract_track`,
+which can skip unrelated MP4 samples using the index. IDs can have gaps or appear
+out of numerical order.
 
 For HLS, refresh `player.subtitle_renditions()` when the variant changes. Call
 `player.fetch_subtitle_track(&rendition)` on a worker thread to download one playlist snapshot.

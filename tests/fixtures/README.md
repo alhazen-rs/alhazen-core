@@ -1,6 +1,13 @@
 # Test fixtures
 
-## How these fixtures were generated
+## Text-only MP4
+
+`text_tracks.mp4` is a synthetic ISO-BMFF file assembled from boxes without a codec
+or external muxer. The two `trak` boxes have IDs 42 and 7 in that order. Each contains
+one `tx3g` sample ("First" or "Second") followed by an empty sample, each lasting 1000
+ticks at 1000 ticks per second. It contains no audio or video.
+
+## How the audio and video fixtures were generated
 
 Requires ffmpeg with `libsvtav1` and `libopus`.
 
