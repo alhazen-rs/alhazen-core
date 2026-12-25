@@ -210,9 +210,14 @@ For container-embedded subtitle tracks (Matroska `S_TEXT/UTF8`, `S_TEXT/WEBVTT`,
 and MP4 `tx3g`, `wvtt`), `subtitle::extract_tracks` / `extract_track` extract cues directly
 through any `Demuxer` without `ffmpeg`, while also reporting bitmap tracks (`info.is_text() ==
 false`). Single packets can also be decoded incrementally with `subtitle::decode_packet` and
-`SubtitleTrack::push_cue`. For HLS streams, `Player::subtitle_renditions()` lists available
-WebVTT renditions (`EXT-X-MEDIA:TYPE=SUBTITLES`) and `hls::fetch_subtitle_track(&r.uri)` loads
-them on demand (with `X-TIMESTAMP-MAP` alignment, discontinuities, and AES-128 decryption).
+`SubtitleTrack::push_cue`. Extracting text consumes the demuxer through EOF. Use a separate
+reader for playback and perform extraction off the UI thread.
+
+For HLS, refresh `player.subtitle_renditions()` when the variant changes. Call
+`player.fetch_subtitle_track(&rendition)` on a worker thread to download one playlist snapshot.
+This uses the main clock for discontinuities already observed by the player. Later ones fall
+back to playlist timing until reloaded. The standalone `hls::fetch_subtitle_track(&url)`
+has no player clock and assumes the first map is aligned to the playlist.
 
 ## Supported formats
 
@@ -266,9 +271,10 @@ Containers are recognised by their content, not their extension. Raw video strea
   download.
 
 - **Subtitles:** WebVTT renditions (`EXT-X-MEDIA:TYPE=SUBTITLES`, `SUBTITLES="group"`) are listed
-  by `Player::subtitle_renditions()` and loaded on demand via `hls::fetch_subtitle_track(&r.uri)`
-  (supporting `X-TIMESTAMP-MAP`, discontinuities, byte ranges, AES-128, and cross-segment cue
-  deduplication).
+  by `Player::subtitle_renditions()` and loaded on demand via `Player::fetch_subtitle_track`.
+  Supports `X-TIMESTAMP-MAP`, 33-bit timestamp wrap, shared WebVTT headers (`EXT-X-MAP`),
+  byte ranges, AES-128 media segments and cross-segment cue deduplication. Live playlists
+  are read once and do not refresh automatically.
 
 Not yet: low-latency HLS, DASH.
 

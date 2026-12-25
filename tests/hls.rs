@@ -517,3 +517,51 @@ fn subtitle_renditions_are_listed_and_fetched_on_demand() {
     assert_eq!(track.active_at(Duration::from_secs(6)).next().unwrap().text, "Spanning");
     assert_eq!(track.active_at(Duration::from_secs(14)).next().unwrap().text, "After break");
 }
+
+#[test]
+fn subtitle_map_supplies_a_shared_webvtt_header() {
+    let server = Server::dir(root());
+    server.set_body(
+        "captions.m3u8",
+        "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:6\n\
+         #EXT-X-MAP:URI=\"init.vtt\",BYTERANGE=\"6@2\"\n\
+         #EXTINF:6,\n0.vtt\n#EXTINF:6,\n1.vtt\n#EXT-X-ENDLIST\n",
+    );
+    server.set_body("init.vtt", "--WEBVTT--");
+    server.set_body("0.vtt", "00:01.000 --> 00:02.000\nOne\n");
+    server.set_body("1.vtt", "00:07.000 --> 00:08.000\nTwo\n");
+    let url = Url::parse(&server.url("captions.m3u8")).unwrap();
+    let track = alhazen_core::hls::fetch_subtitle_track(&url).unwrap();
+    assert_eq!(server.hits("init.vtt"), 1);
+    assert!(track.skipped().is_empty());
+    assert_eq!(track.cues().iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["One", "Two"]);
+}
+
+#[test]
+fn subtitle_fetch_uses_the_main_raw_clock_even_with_nonzero_discontinuity_sequence() {
+    let server = Server::dir(root());
+    // The packed audio fixture starts at 900000 ticks (10 s). This subtitle's
+    // LOCAL zero maps to 12 s, so its first cue belongs at 3 s of playback.
+    server.set_body(
+        "clock.m3u8",
+        "#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"English\",URI=\"captions.m3u8\"\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=128000,SUBTITLES=\"s\"\nmain.m3u8\n",
+    );
+    for (playlist, segment) in [("main.m3u8", "packed/seg0.aac"), ("captions.m3u8", "body.vtt")] {
+        server.set_body(
+            playlist,
+            format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-DISCONTINUITY-SEQUENCE:7\n#EXTINF:4,\n{segment}\n#EXT-X-ENDLIST\n"),
+        );
+    }
+    server.set_body(
+        "body.vtt",
+        "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:1080000,LOCAL:00:00:00.000\n\n00:01.000 --> 00:02.000\nShifted\n",
+    );
+    let d = demux(&server.url("clock.m3u8"));
+    let control = d.control();
+    let rendition = &control.subtitle_renditions()[0];
+    assert_eq!(server.hits("body.vtt"), 0);
+    let track = control.fetch_subtitle_track(rendition).unwrap();
+    assert_eq!(track.cues()[0].start, Duration::from_secs(3));
+    assert!(track.active_at(Duration::from_secs(1)).next().is_none());
+}

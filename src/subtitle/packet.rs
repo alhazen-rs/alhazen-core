@@ -4,6 +4,7 @@
 //! [`Packet`]s with `pts` and `duration`, without knowing subtitle text formats. This module owns
 //! decoding those packets into [`SubtitleCue`]s and populating [`SubtitleTrack`]s.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::Result;
@@ -115,7 +116,8 @@ pub fn decode_packet(codec: &Codec, packet: &Packet) -> Vec<SubtitleCue> {
     }
 }
 
-/// Extracts all embedded subtitle tracks from `demuxer` in a single pass.
+/// Extracts all embedded subtitle tracks from the current position in a single pass.
+/// This consumes packets through EOF. Use a separate demuxer for playback.
 ///
 /// All subtitle tracks (including bitmap tracks with `info.is_text() == false` and an empty
 /// [`SubtitleTrack`]) are returned in container order. When no text subtitle tracks exist, no
@@ -152,7 +154,8 @@ pub fn extract_tracks(demuxer: &mut dyn Demuxer) -> Result<Vec<EmbeddedSubtitleT
 }
 
 /// Extracts a single embedded subtitle track matching `track_id` (`StreamInfo::id`).
-/// Returns `Ok(None)` if no subtitle track has that id.
+/// Returns `Ok(None)` if no subtitle track has that id. For a text track this reads from
+/// the current position through EOF, including packets on other streams.
 pub fn extract_track(demuxer: &mut dyn Demuxer, track_id: u32) -> Result<Option<EmbeddedSubtitleTrack>> {
     let Some(info) = demuxer
         .streams()
@@ -179,13 +182,22 @@ pub fn extract_track(demuxer: &mut dyn Demuxer, track_id: u32) -> Result<Option<
     Ok(Some(EmbeddedSubtitleTrack { info, track }))
 }
 
+// A short UTF-8 sample ending in NUL (e.g. "Yes\0") can look like BOM-less
+// UTF-16 to a detector designed for whole files. tx3g UTF-16 carries a BOM.
+fn packet_text(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text.trim_start_matches('\u{feff}')),
+        Err(_) => decode_text(bytes),
+    }
+}
+
 fn decode_plain_text(bytes: &[u8]) -> Option<String> {
-    let bytes = trim_trailing_nul(bytes);
     if bytes.is_empty() {
         return None;
     }
-    let decoded = decode_text(bytes);
-    let normalized = normalize_line_endings(decoded.strip_prefix('\u{feff}').unwrap_or(&decoded));
+    let decoded = packet_text(bytes);
+    // A trailing zero byte can be part of a UTF-16 code unit. Only trim decoded NULs.
+    let normalized = normalize_line_endings(decoded.trim_end_matches('\0'));
     let trimmed = normalized.trim_end_matches('\n');
     if trimmed.is_empty() {
         return None;
@@ -196,12 +208,11 @@ fn decode_plain_text(bytes: &[u8]) -> Option<String> {
 /// Decodes a Matroska `S_TEXT/ASS` / `S_TEXT/SSA` block payload:
 /// `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`.
 fn decode_matroska_ass(bytes: &[u8]) -> Option<String> {
-    let bytes = trim_trailing_nul(bytes);
     if bytes.is_empty() {
         return None;
     }
-    let decoded = decode_text(bytes);
-    let normalized = normalize_line_endings(&decoded);
+    let decoded = packet_text(bytes);
+    let normalized = normalize_line_endings(decoded.trim_end_matches('\0'));
     let text_field = normalized.splitn(9, ',').nth(8)?;
     match ass::normalize_dialogue_text(text_field) {
         DialogueText::Text(text) => Some(text),
@@ -282,13 +293,6 @@ fn next_iso_box(data: &[u8], pos: usize) -> Option<(&[u8], &[u8], usize)> {
     Some((&head[4..8], payload, end))
 }
 
-fn trim_trailing_nul(mut bytes: &[u8]) -> &[u8] {
-    while let Some(&0) = bytes.last() {
-        bytes = &bytes[..bytes.len() - 1];
-    }
-    bytes
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -312,6 +316,20 @@ mod tests {
         out.extend_from_slice(kind);
         out.extend_from_slice(payload);
         out
+    }
+
+    #[test]
+    fn tx3g_trims_whole_characters_only_after_decoding() {
+        for (bytes, expected) in [
+            (&[0xff, 0xfe, b'H', 0, b'i', 0][..], "Hi"),
+            (&[0xfe, 0xff, 0, b'H', 0, b'i', 0, 0], "Hi"),
+            (b"Yes\0", "Yes"),
+        ] {
+            let mut sample = (bytes.len() as u16).to_be_bytes().to_vec();
+            sample.extend_from_slice(bytes);
+            let cues = decode_packet(&Codec::Tx3g, &packet(3, 0, Some(1000), sample));
+            assert_eq!(cues[0].text, expected);
+        }
     }
 
     #[test]

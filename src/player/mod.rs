@@ -622,11 +622,18 @@ impl Player {
         self.hls.as_ref().map(|h| h.audio_renditions()).unwrap_or_default()
     }
 
-    /// HLS: the WebVTT subtitle tracks offered by the variant playing. Pass a rendition's `uri` to
-    /// [`crate::hls::fetch_subtitle_track`] on demand to load its [`crate::subtitle::SubtitleTrack`].
+    /// HLS: the WebVTT tracks offered by the current variant. Refresh on a variant change.
+    /// Load one on demand with [`Self::fetch_subtitle_track`].
     #[cfg(feature = "hls")]
     pub fn subtitle_renditions(&self) -> Vec<crate::hls::SubtitleRendition> {
         self.hls.as_ref().map(|h| h.subtitle_renditions()).unwrap_or_default()
+    }
+
+    /// Download a subtitle playlist snapshot on a worker thread (blocking). Uses the main
+    /// clock for discontinuities already seen. Unseen ones use playlist timing until reloaded.
+    #[cfg(feature = "hls")]
+    pub fn fetch_subtitle_track(&self, rendition: &crate::hls::SubtitleRendition) -> Result<crate::subtitle::SubtitleTrack> {
+        self.hls.as_ref().ok_or(Error::Unsupported("not an HLS stream"))?.fetch_subtitle_track(rendition)
     }
 
     /// HLS: switches to another of `audio_renditions()`. On VOD the new audio is heard at once

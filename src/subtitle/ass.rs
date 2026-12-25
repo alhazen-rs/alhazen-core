@@ -214,10 +214,12 @@ pub(super) fn normalize_dialogue_text(raw: &str) -> DialogueText {
     let mut i = 0;
     let mut drawing = false;
     let mut has_visible_text = false;
+    // Once there is no closing brace left, subsequent openers are literal.
+    let mut may_close = true;
 
     while i < bytes.len() {
         match bytes[i] {
-            b'{' => {
+            b'{' if may_close => {
                 if let Some(rel_end) = raw[i + 1..].find('}') {
                     let body = &raw[i + 1..i + 1 + rel_end];
                     if let Some(slash) = body.find('\\') {
@@ -233,6 +235,7 @@ pub(super) fn normalize_dialogue_text(raw: &str) -> DialogueText {
                     i += rel_end + 2;
                     continue;
                 }
+                may_close = false;
                 if !drawing {
                     has_visible_text = true;
                 }

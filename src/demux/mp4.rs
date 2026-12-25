@@ -885,7 +885,7 @@ mod tests {
     }
 
     fn sample(stream: u32, offset: u64, size: u64) -> SampleRef {
-        SampleRef { stream, offset, size, pts: Duration::ZERO, dts: Duration::ZERO, keyframe: false }
+        SampleRef { stream, offset, size, pts: Duration::ZERO, dts: Duration::ZERO, duration: Duration::ZERO, keyframe: false }
     }
 
     #[test]
@@ -1106,6 +1106,7 @@ mod tests {
             size: 1,
             pts: Duration::from_millis(ms),
             dts: Duration::from_millis(ms),
+            duration: Duration::ZERO,
             keyframe: true,
         };
         let ordered = interleave_by_time(vec![s(1, 0, 0), s(1, 10, 40), s(1, 20, 80), s(2, 100, 0), s(2, 110, 20), s(2, 120, 60)]);

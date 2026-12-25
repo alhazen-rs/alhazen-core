@@ -444,22 +444,22 @@ fn strip_markup_and_decode_entities(input: &str) -> Cow<'_, str> {
 /// Matches an ASS override tag block starting with `{\` up to its closing `}` (no newline inside).
 /// Returns `(byte_len, drawing_scale_update)`.
 fn match_ass_override(s: &str) -> Option<(usize, Option<u32>)> {
-    let close = s.find('}')?;
-    let inner = &s[1..close];
-    if inner.contains('\n') {
+    let close = 1 + s[1..].find(['{', '}', '\n'])?;
+    if s.as_bytes()[close] != b'}' {
         return None;
     }
-    Some((close + 1, ass::drawing_scale_update(inner)))
+    Some((close + 1, ass::drawing_scale_update(&s[1..close])))
 }
 
 /// Matches a WebVTT or SRT tag starting at `s` (`s` starts with `<`).
 /// Returns `(byte_len, optional_replacement_char)`.
 fn match_markup_tag(s: &str) -> Option<(usize, Option<char>)> {
-    let close = s.find('>')?;
-    let inner = &s[1..close];
-    if inner.is_empty() || inner.contains(['<', '\n']) {
+    // Stop on the next opener as well, so a run of '<' is scanned only once.
+    let close = 1 + s[1..].find(['<', '>', '\n'])?;
+    if close == 1 || s.as_bytes()[close] != b'>' {
         return None;
     }
+    let inner = &s[1..close];
 
     // WebVTT karaoke timestamp tag, e.g. `<00:01:02.500>` or `<01:02.500>`.
     if vtt::parse_timestamp(inner).is_some() {
@@ -512,9 +512,9 @@ fn match_markup_tag(s: &str) -> Option<(usize, Option<char>)> {
 
 /// Decodes a named or numeric HTML/WebVTT character reference starting at `s` (`&...;`).
 fn decode_entity(s: &str) -> Option<(usize, char)> {
-    let semi = s.find(';')?;
-    // Cap length so malformed text with a far-away `;` does not scan unboundedly.
-    if !(2..=12).contains(&semi) {
+    // Bound the search itself, including when the semicolon is missing.
+    let semi = s.bytes().take(13).position(|b| b == b';')?;
+    if semi < 2 {
         return None;
     }
     let body = &s[1..semi];
@@ -678,6 +678,13 @@ mod tests {
             text: r#"fn main() { println!("hi\n"); }"#.into(),
         };
         assert!(matches!(code.plain_text(), Cow::Borrowed(r#"fn main() { println!("hi\n"); }"#)));
+    }
+
+    #[test]
+    fn malformed_markup_does_not_hide_later_text() {
+        let prefix = "<&".repeat(4096);
+        let text = format!("{prefix}<i>字幕</i>&amp;");
+        assert_eq!(strip_markup_and_decode_entities(&text), format!("{prefix}字幕&"));
     }
 
     #[test]

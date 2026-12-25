@@ -56,7 +56,10 @@ pub struct AudioRendition {
 pub struct HlsControl {
     variants: Vec<VariantInfo>,
     renditions: Vec<AudioRendition>,
-    subtitles: Vec<SubtitleRendition>,
+    subtitle_groups: Vec<Option<String>>,
+    subtitles: Vec<Rendition>,
+    /// Main playlist offsets already observed, keyed by discontinuity sequence.
+    subtitle_offsets: Mutex<HashMap<u64, i128>>,
     current: AtomicUsize,
     requested: Mutex<Option<Variant>>,
     requested_audio: Mutex<Option<usize>>,
@@ -87,7 +90,17 @@ impl HlsControl {
 
     /// The WebVTT subtitle renditions offered by the variant being played.
     pub fn subtitle_renditions(&self) -> Vec<SubtitleRendition> {
-        self.subtitles.clone()
+        let Some(Some(group)) = self.subtitle_groups.get(self.current_variant()) else {
+            return Vec::new();
+        };
+        self.subtitles.iter().filter(|r| r.group == *group).filter_map(SubtitleRendition::from_rendition).collect()
+    }
+
+    /// Blocking, one-shot download using the main timeline known at the time of the call.
+    /// No network I/O is performed under the timeline lock.
+    pub fn fetch_subtitle_track(&self, rendition: &SubtitleRendition) -> Result<crate::subtitle::SubtitleTrack> {
+        let offsets = self.subtitle_offsets.lock().unwrap().clone();
+        super::subtitles::fetch_with_offsets(&rendition.uri, offsets)
     }
 
     /// Switches to another of `audio_renditions()`.
@@ -279,14 +292,6 @@ impl HlsDemuxer {
             Some(g) => renditions.iter().filter(|r| r.group == g).collect(),
             None => Vec::new(),
         };
-        let subtitles: Vec<SubtitleRendition> = match variants[chosen].subtitle_group.as_deref() {
-            Some(g) => subtitle_renditions
-                .iter()
-                .filter(|r| r.group == g)
-                .filter_map(SubtitleRendition::from_rendition)
-                .collect(),
-            None => Vec::new(),
-        };
         let rendition = group.iter().position(|r| r.default).or((!group.is_empty()).then_some(0));
         let audio = match rendition.and_then(|i| group[i].uri.clone()) {
             Some(uri) => {
@@ -304,7 +309,9 @@ impl HlsDemuxer {
                 .map(|v| VariantInfo { bandwidth: v.bandwidth, resolution: v.resolution, codecs: v.codecs.clone(), frame_rate: v.frame_rate })
                 .collect(),
             renditions: group.iter().map(|r| AudioRendition { name: r.name.clone(), language: r.language.clone() }).collect(),
-            subtitles,
+            subtitle_groups: variants.iter().map(|v| v.subtitle_group.clone()).collect(),
+            subtitles: subtitle_renditions,
+            subtitle_offsets: Mutex::new(HashMap::new()),
             current: AtomicUsize::new(chosen),
             requested: Mutex::new(None),
             requested_audio: Mutex::new(None),
@@ -475,7 +482,16 @@ impl HlsDemuxer {
                     {
                         lane.track.switch(v);
                     }
-                    Self::open_segment(lane, timeline, s)?
+                    Self::open_segment(lane, timeline, s)?;
+                    if lane.role == Role::Main && !control.subtitles.is_empty()
+                        && let Some(open) = &lane.seg
+                    {
+                        let mut offsets = control.subtitle_offsets.lock().unwrap();
+                        if lane.jumped {
+                            offsets.clear();
+                        }
+                        offsets.insert(open.disc, open.offset);
+                    }
                 }
                 Some(TrackEvent::End(epoch)) if epoch < lane.epoch => {}
                 Some(TrackEvent::End(_)) => lane.ended = true,
@@ -657,13 +673,33 @@ mod tests {
         HlsControl {
             variants: Vec::new(),
             renditions: Vec::new(),
+            subtitle_groups: Vec::new(),
             subtitles: Vec::new(),
+            subtitle_offsets: Mutex::new(HashMap::new()),
             current: AtomicUsize::new(current),
             requested: Mutex::new(None),
             requested_audio: Mutex::new(None),
             events: Mutex::new(None),
             shutdown: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn subtitle_groups_follow_the_active_variant() {
+        let mut c = control(0);
+        c.subtitle_groups = vec![Some("a".into()), Some("b".into()), None];
+        let text = "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"a\",NAME=\"One\",URI=\"one.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"b\",NAME=\"Two\",URI=\"two.m3u8\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=100,SUBTITLES=\"a\"\nmain.m3u8\n";
+        let base = Url::parse("https://example.invalid/master.m3u8").unwrap();
+        let Playlist::Master(master) = playlist::parse(text, &base).unwrap() else { panic!() };
+        c.subtitles = master.subtitles;
+        assert_eq!(c.subtitle_renditions()[0].name, "One");
+        c.variant_changed(1);
+        assert_eq!(c.subtitle_renditions()[0].name, "Two");
+        c.variant_changed(2);
+        assert!(c.subtitle_renditions().is_empty());
     }
 
     fn segment(seq: u64, variant: usize) -> SegmentData {

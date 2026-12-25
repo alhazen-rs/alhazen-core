@@ -45,7 +45,6 @@ pub struct VttSegment {
 pub struct HlsVttAssembler {
     track: SubtitleTrack,
     mpegts_offsets: HashMap<u64, i128>,
-    external_mpegts_offset: Option<i128>,
 }
 
 impl HlsVttAssembler {
@@ -55,36 +54,42 @@ impl HlsVttAssembler {
         Self {
             track: SubtitleTrack::empty(Some(SubtitleFormat::WebVtt)),
             mpegts_offsets: HashMap::new(),
-            external_mpegts_offset: None,
         }
     }
 
     /// Creates an assembler anchored to an external MPEG-TS timeline offset (in nanoseconds,
     /// `timeline_ns = mpegts_ns + offset_ns`) for discontinuity sequence 0.
     pub fn with_mpegts_offset(offset_nanos: i128) -> Self {
-        Self {
-            track: SubtitleTrack::empty(Some(SubtitleFormat::WebVtt)),
-            mpegts_offsets: HashMap::new(),
-            external_mpegts_offset: Some(offset_nanos),
-        }
+        let mut assembler = Self::new();
+        assembler.set_mpegts_offset(0, offset_nanos);
+        assembler
+    }
+
+    /// Set the main rendition's timeline offset before adding any cues for this sequence.
+    pub fn set_mpegts_offset(&mut self, discontinuity_seq: u64, offset_nanos: i128) {
+        self.mpegts_offsets.insert(discontinuity_seq, offset_nanos);
     }
 
     /// Merges one WebVTT segment at `segment_start` in `discontinuity_seq`.
     pub fn push_segment(&mut self, discontinuity_seq: u64, segment_start: Duration, segment: VttSegment) {
-        let shift_ns = if let Some(map) = segment.timestamp_map {
-            let cue_to_mpegts = map.mpegts_nanos() - map.local.as_nanos() as i128;
-            let origin_offset = *self.mpegts_offsets.entry(discontinuity_seq).or_insert_with(|| {
-                if discontinuity_seq == 0
-                    && let Some(ext) = self.external_mpegts_offset
-                {
-                    return ext;
-                }
-                segment_start.as_nanos() as i128 - cue_to_mpegts
-            });
-            cue_to_mpegts + origin_offset
+        // RFC 8216 §3.5: a missing map means LOCAL zero corresponds to MPEGTS zero.
+        let start_ns = segment_start.as_nanos() as i128;
+        let mut shift_ns = if let Some(map) = segment.timestamp_map {
+            let local_to_ts = map.mpegts_nanos() - map.local.as_nanos() as i128;
+            let offset = self.mpegts_offsets.entry(discontinuity_seq).or_insert(start_ns - local_to_ts);
+            local_to_ts.saturating_add(*offset)
         } else {
-            0
+            self.mpegts_offsets.get(&discontinuity_seq).copied().unwrap_or(0)
         };
+
+        // Pick the 33-bit PES epoch nearest this segment. Use an actual cue as the
+        // reference: LOCAL can be outside the segment, even in a different epoch.
+        const WRAP_NS: i128 = (1i128 << 33) * 1_000_000_000 / 90_000;
+        if let Some(first) = segment.cues.first() {
+            let expected = start_ns - first.start.as_nanos() as i128;
+            let delta = shift_ns.rem_euclid(WRAP_NS) - expected.rem_euclid(WRAP_NS);
+            shift_ns = expected + (delta + WRAP_NS / 2).rem_euclid(WRAP_NS) - WRAP_NS / 2;
+        }
 
         for mut cue in segment.cues {
             if shift_ns != 0 {
@@ -509,6 +514,24 @@ mod tests {
         assert_eq!(at(&track, 19_500), ["After disc"]);
         assert_eq!(track.cues()[4].start, Duration::from_secs(19));
         assert_eq!(track.cues()[4].end, Duration::from_millis(20_500));
+    }
+
+    #[test]
+    fn hls_unwraps_segment_relative_maps_and_resets_at_discontinuity() {
+        let mut asm = HlsVttAssembler::new();
+        for (disc, start, ticks) in [(0, 0, (1u64 << 33) - 540_000), (0, 6, 0), (1, 12, 0)] {
+            let text = format!("WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00.000,MPEGTS:{ticks}\n\n00:01.000 --> 00:02.000\nHi\n");
+            asm.push_segment(disc, Duration::from_secs(start), parse_segment(&text));
+        }
+        let starts: Vec<_> = asm.track().cues().iter().map(|c| c.start).collect();
+        assert_eq!(starts, [1, 7, 13].map(Duration::from_secs));
+    }
+
+    #[test]
+    fn hls_missing_map_uses_zero_to_zero_with_external_clock() {
+        let mut asm = HlsVttAssembler::with_mpegts_offset(-10_000_000_000);
+        asm.push_segment(0, Duration::ZERO, parse_segment("WEBVTT\n\n00:11.000 --> 00:12.000\nHi\n"));
+        assert_eq!(at(asm.track(), 1500), ["Hi"]);
     }
 
     #[test]
