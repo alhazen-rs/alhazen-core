@@ -69,3 +69,23 @@ fn explicit_vtt_bytes_entry_handles_utf16_and_skips_bad_blocks() {
     let cue = track.active_at(Duration::from_millis(3500)).next().unwrap();
     assert_eq!(cue.plain_text(), "karaoke line");
 }
+
+#[test]
+fn ass_auto_detection_encoding_and_plain_text_cleanup() {
+    let ass = "[Script Info]\r\n\
+               ScriptType: v4.00+\r\n\r\n\
+               [Events]\r\n\
+               Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n\
+               Comment: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,ignored comment\r\n\
+               Dialogue: 0,0:00:01.00,0:00:03.00,Signs,,0,0,0,,{\\p1}m 0 0 l 50 50{\\p0}\r\n\
+               Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}第一行\\N第二行，带逗号\r\n";
+    let (gbk, _, lossy) = encoding_rs::GBK.encode(ass);
+    assert!(!lossy);
+
+    let track = SubtitleTrack::parse_bytes(&gbk);
+    assert_eq!(track.format(), Some(SubtitleFormat::Ass));
+    assert!(track.skipped().is_empty());
+    assert_eq!(track.cues().len(), 1);
+    let cue = track.active_at(Duration::from_secs(2)).next().unwrap();
+    assert_eq!(cue.plain_text(), "第一行\n第二行，带逗号");
+}

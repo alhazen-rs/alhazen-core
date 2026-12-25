@@ -70,7 +70,7 @@ if let Some(frame) = player.current_frame() { /* draw it */ }
 
 - [Getting started](#getting-started)
 - [Integrating with a UI toolkit](#integrating-with-a-ui-toolkit)
-- [External subtitles (SRT and WebVTT)](#external-subtitles-srt-and-webvtt)
+- [External subtitles (SRT, WebVTT, and ASS)](#external-subtitles-srt-webvtt-and-ass)
 - [Supported formats](#supported-formats)
 - [How decoding is chosen](#how-decoding-is-chosen)
 - [Cargo features](#cargo-features)
@@ -176,22 +176,22 @@ if let Some((VideoFrame::Native(frame), due)) = player.upcoming_frame(Duration::
 [alhazen-gpui](https://github.com/alhazen-rs/alhazen-gpui) is a complete example: about 450
 lines for the player entity and the element.
 
-## External subtitles (SRT and WebVTT)
+## External subtitles (SRT, WebVTT, and ASS)
 
 Parse a sidecar once, then query it at the player's media position on each redraw:
 
 ```rust
 use alhazen_core::subtitle::SubtitleTrack;
 
-// Format (SRT or WebVTT) and encoding (UTF-8, UTF-16, or legacy ones such as Windows-1256)
-// are detected from the file's content.
-let track = SubtitleTrack::parse_bytes(&std::fs::read("movie.vtt")?);
+// Format (SRT, WebVTT, or ASS/SSA) and encoding (UTF-8, UTF-16, or legacy ones such as
+// Windows-1256 or GBK) are detected from the file's content.
+let track = SubtitleTrack::parse_bytes(&std::fs::read("movie.ass")?);
 // Broken cues are left out; the rest plays. `track.skipped()` lists them (line and reason).
 
 // In the render loop, draw every active cue, including overlapping dialogue.
 for cue in track.active_at(player.position()) {
-    // `cue.text` keeps inline markup as untrusted text; `cue.plain_text()` strips tags and
-    // decodes HTML entities (`&amp;`, `&lt;`, `&nbsp;`, ...).
+    // `cue.text` keeps inline markup as untrusted text; `cue.plain_text()` strips WebVTT/SRT
+    // tags and ASS `{\...}` override blocks, and decodes HTML entities (`&amp;`, `&lt;`, ...).
     let text = cue.plain_text();
 }
 ```
@@ -199,7 +199,8 @@ for cue in track.active_at(player.position()) {
 `parse_bytes` detects both the character encoding (UTF-8 or UTF-16 with or without a BOM, or a
 legacy encoding such as Windows-1256, Windows-1251 or GBK, guessed the way Firefox guesses
 unlabeled pages) and the subtitle format from content. Explicit entry points (`from_srt`,
-`from_srt_bytes`, `from_vtt`, `from_vtt_bytes`, and `parse` for `&str`) are also available.
+`from_srt_bytes`, `from_vtt`, `from_vtt_bytes`, `from_ass`, `from_ass_bytes`, and `parse` for
+`&str`) are also available.
 
 Replace the displayed subtitles with the query result, clearing them when it is empty.
 Seeking and speed changes need no separate subtitle clock. The application chooses

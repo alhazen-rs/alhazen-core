@@ -1,4 +1,4 @@
-//! External text subtitles (SRT and WebVTT). Query the track at
+//! External text subtitles (SRT, WebVTT, and ASS/SSA). Query the track at
 //! [`Player::position`](crate::Player::position) whenever you draw, including after a seek or a
 //! playback speed change.
 //!
@@ -12,6 +12,7 @@
 //! assert!(track.skipped().is_empty());
 //! ```
 
+mod ass;
 mod srt;
 mod vtt;
 
@@ -27,6 +28,8 @@ pub enum SubtitleFormat {
     Srt,
     /// Web Video Text Tracks (`.vtt`, W3C WebVTT).
     WebVtt,
+    /// Advanced SubStation Alpha / SubStation Alpha (`.ass`, `.ssa`).
+    Ass,
 }
 
 impl fmt::Display for SubtitleFormat {
@@ -34,6 +37,7 @@ impl fmt::Display for SubtitleFormat {
         match self {
             SubtitleFormat::Srt => f.write_str("SRT"),
             SubtitleFormat::WebVtt => f.write_str("WebVTT"),
+            SubtitleFormat::Ass => f.write_str("ASS"),
         }
     }
 }
@@ -45,6 +49,9 @@ impl SubtitleFormat {
         let first_line = input.split(['\n', '\r']).next().unwrap_or("");
         if vtt::has_signature(first_line) {
             return Some(SubtitleFormat::WebVtt);
+        }
+        if ass::has_signature(input) {
+            return Some(SubtitleFormat::Ass);
         }
         if input.split(['\n', '\r']).any(srt::looks_like_timing) {
             return Some(SubtitleFormat::Srt);
@@ -63,10 +70,13 @@ pub struct SubtitleCue {
 }
 
 impl SubtitleCue {
-    /// Cue text with inline WebVTT/SRT markup tags stripped and HTML character references
-    /// (`&amp;`, `&lt;`, `&gt;`, `&nbsp;`, `&lrm;`, `&rlm;`, numeric entities) decoded.
+    /// Cue text with inline WebVTT/SRT markup tags (`<i>`, `<v>`, `<c>`, timestamps, `<font>`),
+    /// ASS override blocks (`{\an8}`, `{\i1}`, `{\p1}...{\p0}` vector drawings), and HTML
+    /// character references (`&amp;`, `&lt;`, `&gt;`, `&nbsp;`, `&lrm;`, `&rlm;`, numeric
+    /// entities) stripped or decoded.
     ///
-    /// Borrows `self.text` without allocating when no tags or entities are present.
+    /// Borrows `self.text` without allocating when no tags, override blocks, or entities are
+    /// present.
     pub fn plain_text(&self) -> Cow<'_, str> {
         strip_markup_and_decode_entities(&self.text)
     }
@@ -129,6 +139,7 @@ impl SubtitleTrack {
     pub fn parse(input: &str) -> Self {
         match SubtitleFormat::detect(input) {
             Some(SubtitleFormat::WebVtt) => vtt::parse(input),
+            Some(SubtitleFormat::Ass) => ass::parse(input),
             Some(SubtitleFormat::Srt) => srt::parse(input),
             None => {
                 let stripped = input.strip_prefix('\u{feff}').unwrap_or(input);
@@ -181,6 +192,18 @@ impl SubtitleTrack {
     /// [`Self::from_vtt`] on a file's bytes in whatever encoding it was saved in.
     pub fn from_vtt_bytes(bytes: &[u8]) -> Self {
         Self::from_vtt(&decode_text(bytes))
+    }
+
+    /// Parse UTF-8 ASS / SSA text (`[Script Info]` / `[Events]`), supporting dynamic `Format:`
+    /// column order, `Comment:` lines, `\N`/`\n`/`\h` escapes, and ignoring vector-drawing-only
+    /// (`{\p1}...`) lines. Malformed lines are left out and listed in [`Self::skipped`].
+    pub fn from_ass(input: &str) -> Self {
+        ass::parse(input)
+    }
+
+    /// [`Self::from_ass`] on a file's bytes in whatever encoding it was saved in.
+    pub fn from_ass_bytes(bytes: &[u8]) -> Self {
+        Self::from_ass(&decode_text(bytes))
     }
 
     pub(crate) fn from_parts(
@@ -283,19 +306,42 @@ pub(crate) fn parse_fraction_millis(fraction: &str) -> Option<u32> {
     Some(val * 10u32.pow(3 - fraction.len() as u32))
 }
 
-/// Strips recognized WebVTT/SRT markup tags and decodes character references in a single pass,
-/// so decoded `&lt;i&gt;` stays literal text and is never re-parsed as a tag.
+/// Strips recognized WebVTT/SRT markup tags, ASS `{\...}` override blocks (including `{\p1}...`
+/// vector drawing payloads), and decodes character references in a single pass, so decoded
+/// `&lt;i&gt;` stays literal text and is never re-parsed as a tag.
 fn strip_markup_and_decode_entities(input: &str) -> Cow<'_, str> {
-    if !input.contains(['<', '&']) {
+    if !input.contains(['<', '&', '{']) {
         return Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
     let mut changed = false;
+    let mut drawing = false;
 
     while i < bytes.len() {
         match bytes[i] {
+            b'{' if bytes.get(i + 1) == Some(&b'\\') => {
+                if let Some((block_len, scale)) = match_ass_override(&input[i..]) {
+                    if let Some(s) = scale {
+                        drawing = s > 0;
+                    }
+                    i += block_len;
+                    changed = true;
+                    continue;
+                }
+                if !drawing {
+                    out.push('{');
+                } else {
+                    changed = true;
+                }
+                i += 1;
+            }
+            _ if drawing => {
+                let ch = input[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+                changed = true;
+            }
             b'<' => {
                 if let Some((tag_len, replacement)) = match_markup_tag(&input[i..]) {
                     if let Some(ch) = replacement {
@@ -327,6 +373,17 @@ fn strip_markup_and_decode_entities(input: &str) -> Cow<'_, str> {
     }
 
     if changed { Cow::Owned(out) } else { Cow::Borrowed(input) }
+}
+
+/// Matches an ASS override tag block starting with `{\` up to its closing `}` (no newline inside).
+/// Returns `(byte_len, drawing_scale_update)`.
+fn match_ass_override(s: &str) -> Option<(usize, Option<u32>)> {
+    let close = s.find('}')?;
+    let inner = &s[1..close];
+    if inner.contains('\n') {
+        return None;
+    }
+    Some((close + 1, ass::drawing_scale_update(inner)))
 }
 
 /// Matches a WebVTT or SRT tag starting at `s` (`s` starts with `<`).
@@ -440,10 +497,17 @@ mod tests {
         let srt = "1\n00:00:01,000 --> 00:00:02,000\nHello SRT\n";
         let vtt = "WEBVTT\n\n00:01.000 --> 00:02.000\nHello VTT\n";
         let vtt_bom = "\u{feff}WEBVTT - Intro\r\n\r\n00:01.000 --> 00:02.000\r\nHi\r\n";
+        let ass = "[Script Info]\nTitle: Demo\n\n[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.00,0:00:02.00,Hello ASS\n";
+        let ass_events_only = "[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.00,0:00:02.00,Excerpt\n";
+        // An SRT whose dialogue happens to mention `[Events]` / `Dialogue:` must stay SRT.
+        let srt_with_brackets = "1\n00:00:01,000 --> 00:00:02,000\n[Events]\nDialogue: not ass\n";
 
         assert_eq!(SubtitleFormat::detect(srt), Some(SubtitleFormat::Srt));
+        assert_eq!(SubtitleFormat::detect(srt_with_brackets), Some(SubtitleFormat::Srt));
         assert_eq!(SubtitleFormat::detect(vtt), Some(SubtitleFormat::WebVtt));
         assert_eq!(SubtitleFormat::detect(vtt_bom), Some(SubtitleFormat::WebVtt));
+        assert_eq!(SubtitleFormat::detect(ass), Some(SubtitleFormat::Ass));
+        assert_eq!(SubtitleFormat::detect(ass_events_only), Some(SubtitleFormat::Ass));
         assert_eq!(SubtitleFormat::detect("WEBVTTX\n\n00:01.000 --> 00:02.000\nHi"), None);
         assert_eq!(SubtitleFormat::detect("<html>not subtitles</html>"), None);
         assert_eq!(SubtitleFormat::detect(""), None);
@@ -455,6 +519,10 @@ mod tests {
         let t_vtt = SubtitleTrack::parse(vtt);
         assert_eq!(t_vtt.format(), Some(SubtitleFormat::WebVtt));
         assert_eq!(at(&t_vtt, 1500), ["Hello VTT"]);
+
+        let t_ass = SubtitleTrack::parse(ass);
+        assert_eq!(t_ass.format(), Some(SubtitleFormat::Ass));
+        assert_eq!(at(&t_ass, 1500), ["Hello ASS"]);
 
         let t_empty = SubtitleTrack::parse("\u{feff}\n \r\n");
         assert_eq!(t_empty.format(), None);
@@ -529,6 +597,21 @@ mod tests {
             text: "a < b <i>hi</i> &amp;lt; &lrm;abc&rlm;".into(),
         };
         assert_eq!(tricky.plain_text(), "a < b hi &lt; \u{200E}abc\u{200F}");
+
+        // ASS override blocks & vector drawing payloads are stripped, while normal code braces stay.
+        let ass_cue = SubtitleCue {
+            start: Duration::ZERO,
+            end: Duration::from_secs(1),
+            text: r"{\an8\t(0,500,\fscx120)}{\k50}Ka{\k50}ra{\p1}m 0 0 l 10 10{\p0}oke".into(),
+        };
+        assert_eq!(ass_cue.plain_text(), "Karaoke");
+
+        let code = SubtitleCue {
+            start: Duration::ZERO,
+            end: Duration::from_secs(1),
+            text: r#"fn main() { println!("hi\n"); }"#.into(),
+        };
+        assert!(matches!(code.plain_text(), Cow::Borrowed(r#"fn main() { println!("hi\n"); }"#)));
     }
 
     #[test]
