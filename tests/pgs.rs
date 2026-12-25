@@ -258,3 +258,81 @@ fn index_rejects_truncated_sets_and_recovers_at_independent_compositions() {
         assert!(track.active_at(Duration::from_secs(1)).is_err());
     }
 }
+
+// Use the player's audio clock. A MockClock advances by the supplied duration
+// regardless of playback speed, so it cannot exercise time-stretched playback.
+#[cfg(feature = "native")]
+#[test]
+fn graphics_and_styled_text_follow_the_audio_clock_across_speed_changes() {
+    use alhazen_core::audio::{AudioOutputConfig, NullOutput};
+    use alhazen_core::demux::WavDemuxer;
+    use alhazen_core::source::MemorySource;
+    use alhazen_core::subtitle::ass;
+    use alhazen_core::{Player, PlayerConfig};
+    use std::time::Instant;
+
+    // Three seconds of silent, mono 16-bit PCM at 48 kHz.
+    let size = 3u32 * 48_000 * 2;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + size).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(48_000u32.to_le_bytes());
+    wav.extend(96_000u32.to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data");
+    wav.extend(size.to_le_bytes());
+    wav.resize(44 + size as usize, 0);
+    let reader = WavDemuxer::open(Box::new(MemorySource::new(wav, "silent.wav"))).unwrap();
+    let out = NullOutput::new(48_000, 2);
+    let config = PlayerConfig { audio_output: AudioOutputConfig::Null(out.clone()), ..Default::default() };
+    let player = Player::open_with_demuxer(Box::new(reader), true, config).unwrap();
+
+    let bytes = [
+        sup_set(45_000, pcs(0x80, false, &[PLACE]), &[colors(), object(1, 1, &[1, 0, 0])]),
+        sup_set(90_000, pcs(0, false, &[]), &[]),
+    ].concat();
+    let mut graphics = Track::from_sup(bytes.as_slice()).unwrap();
+    let text = ass::Track::parse(r"[Events]
+Format: Start, End, Text
+Dialogue: 0:00:00.50,0:00:01.00,{\move(0,0,500,0)\fad(500,0)}Hello");
+
+    let ms = Duration::from_millis;
+    let play_until = |target: Duration, step: Duration| {
+        player.play();
+        let start = Instant::now();
+        let mut saw_full_step = false;
+        while player.position() < target {
+            assert!(start.elapsed() < Duration::from_secs(5), "stuck at {:?}", player.position());
+            let before = player.position();
+            out.pull(48); // One millisecond at the output device.
+            let delta = player.position() - before;
+            assert!(delta <= step, "clock advanced by {delta:?}, expected at most {step:?}");
+            saw_full_step |= delta == step;
+            if delta.is_zero() {
+                std::thread::sleep(ms(1));
+            }
+        }
+        assert!(saw_full_step);
+        player.pause();
+    };
+
+    player.set_speed(2.0);
+    player.seek(Duration::ZERO); // Discard any audio already queued at normal speed.
+    play_until(ms(625), ms(2));
+    let position = player.position();
+    assert_eq!(graphics.active_at(position).unwrap().unwrap().regions[0].bgra, WHITE);
+    let line = &text.active_at(position)[0];
+    let x = line.position.unwrap().0;
+    assert!((125.0..127.0).contains(&x));
+    assert!((0.25..0.254).contains(&line.opacity));
+    out.pull(4800);
+    assert_eq!(player.position(), position);
+
+    player.set_speed(0.5);
+    player.seek(ms(900));
+    play_until(ms(1000), Duration::from_micros(500));
+    assert!(graphics.active_at(player.position()).unwrap().is_none());
+    assert!(text.active_at(player.position()).is_empty());
+    player.seek(ms(750));
+    assert_eq!(graphics.active_at(player.position()).unwrap().unwrap().regions[0].bgra, WHITE);
+    assert_eq!(text.active_at(player.position())[0].position, Some((250.0, 0.0)));
+}
