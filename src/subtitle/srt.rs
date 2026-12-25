@@ -1,146 +1,60 @@
-//! External text subtitles. Query the track at [`Player::position`](crate::Player::position)
-//! whenever you draw, including after a seek or a playback speed change.
-//!
-//! ```
-//! use alhazen_core::subtitle::SubtitleTrack;
-//! use std::time::Duration;
-//!
-//! let track = SubtitleTrack::from_srt("1\n00:00:01,000 --> 00:00:03,000\nHello!\n");
-//! let mut active = track.active_at(Duration::from_secs(2));
-//! assert_eq!(active.next().unwrap().text, "Hello!");
-//! assert!(track.skipped().is_empty());
-//! ```
+//! SubRip (`.srt`) parser.
 
 use std::time::Duration;
 
-/// A subtitle displayed from `start` (inclusive) to `end` (exclusive).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SubtitleCue {
-    pub start: Duration,
-    pub end: Duration,
-    /// Line breaks are normalized to `\n`. Inline markup is preserved as untrusted text.
-    pub text: String,
-}
+use super::{
+    SubtitleCue, SubtitleError, SubtitleFormat, SubtitleTrack, normalize_line_endings,
+    parse_fraction_millis,
+};
 
-/// A malformed SubRip cue, left out of the track. Line numbers start at one.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("invalid SRT at line {line}: {reason}")]
-pub struct SrtError {
-    pub line: usize,
-    reason: &'static str,
-}
+pub(super) fn parse(input: &str) -> SubtitleTrack {
+    let normalized = normalize_line_endings(input.strip_prefix('\u{feff}').unwrap_or(input));
+    let mut lines = normalized.lines().enumerate();
+    let mut cues = Vec::new();
+    let mut skipped = Vec::new();
 
-/// An in-memory subtitle track, independent of the renderer and playback state.
-#[derive(Debug)]
-pub struct SubtitleTrack {
-    cues: Vec<SubtitleCue>,
-    // The latest end time up to and including each cue. End times themselves
-    // need not be sorted: a short cue can sit inside a much longer one.
-    latest_end: Vec<Duration>,
-    skipped: Vec<SrtError>,
-}
-
-impl SubtitleTrack {
-    /// Parse UTF-8 SubRip text, accepting an optional BOM and optional cue numbers.
-    /// Blocks are separated by blank lines. An empty file yields an empty track.
-    ///
-    /// Real-world files often have a few broken cues, so a malformed block (bad timing, a
-    /// nonpositive interval, no text) is left out and listed in [`Self::skipped`]; the rest of
-    /// the file still plays. Timing lines may carry position data after the end time
-    /// (`X1:100 X2:600 ...`), and timestamps may have one-digit fields (`0:0:1,5`).
-    pub fn from_srt(input: &str) -> Self {
-        let mut lines = input.strip_prefix('\u{feff}').unwrap_or(input).lines().enumerate();
-        let mut cues = Vec::new();
-        let mut skipped = Vec::new();
-        while let Some((mut i, mut timing)) = lines.find(|(_, line)| !line.trim().is_empty()) {
-            if timing.trim().bytes().all(|b| b.is_ascii_digit()) {
-                match lines.next() {
-                    Some((j, line)) if !line.trim().is_empty() => (i, timing) = (j, line),
-                    _ => {
-                        skipped.push(SrtError { line: i + 1, reason: "missing timing after cue number" });
-                        continue;
-                    }
+    while let Some((mut i, mut timing)) = lines.find(|(_, line)| !line.trim().is_empty()) {
+        if timing.trim().bytes().all(|b| b.is_ascii_digit()) {
+            match lines.next() {
+                Some((j, line)) if !line.trim().is_empty() => (i, timing) = (j, line),
+                _ => {
+                    skipped.push(SubtitleError::new(
+                        Some(SubtitleFormat::Srt),
+                        i + 1,
+                        "missing timing after cue number",
+                    ));
+                    continue;
                 }
             }
-            // The block's text runs to the next blank line, read even when the timing is bad
-            // so the next block starts in the right place.
-            let mut text = String::new();
-            for (_, line) in lines.by_ref() {
-                if line.trim().is_empty() {
-                    break;
-                }
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(line);
-            }
-            match cue(timing, text) {
-                Ok(cue) => cues.push(cue),
-                Err(reason) => skipped.push(SrtError { line: i + 1, reason }),
-            }
         }
-
-        cues.sort_by_key(|cue| cue.start);
-        let mut latest = Duration::ZERO;
-        let latest_end = cues
-            .iter()
-            .map(|cue| {
-                latest = latest.max(cue.end);
-                latest
-            })
-            .collect();
-        Self { cues, latest_end, skipped }
+        // The block's text runs to the next blank line, read even when the timing is bad
+        // so the next block starts in the right place.
+        let mut text = String::new();
+        for (_, line) in lines.by_ref() {
+            if line.trim().is_empty() {
+                break;
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(line);
+        }
+        match cue(timing, text) {
+            Ok(cue) => cues.push(cue),
+            Err(reason) => skipped.push(SubtitleError::new(Some(SubtitleFormat::Srt), i + 1, reason)),
+        }
     }
 
-    /// [`Self::from_srt`] on a file's bytes in whatever encoding it was saved in: UTF-8 or
-    /// UTF-16 (with or without a byte order mark), or a legacy one such as Windows-1256
-    /// (Arabic), Windows-1251 (Cyrillic) or GBK, guessed the way Firefox guesses unlabeled pages.
-    pub fn from_srt_bytes(bytes: &[u8]) -> Self {
-        Self::from_srt(&decode_text(bytes))
-    }
-
-    /// All cues in start order, preserving file order for ties.
-    pub fn cues(&self) -> &[SubtitleCue] {
-        &self.cues
-    }
-
-    /// The malformed blocks left out of the track, in file order.
-    pub fn skipped(&self) -> &[SrtError] {
-        &self.skipped
-    }
-
-    /// All cues visible at this media position, in the same order as [`Self::cues`].
-    /// Queries allocate nothing and can run in any order.
-    pub fn active_at(&self, position: Duration) -> impl Iterator<Item = &SubtitleCue> {
-        let past = self.latest_end.partition_point(|&end| end <= position);
-        self.cues[past..].iter().take_while(move |cue| cue.start <= position).filter(move |cue| position < cue.end)
-    }
+    SubtitleTrack::from_parts(Some(SubtitleFormat::Srt), cues, skipped)
 }
 
-/// A text file's bytes as text, whatever its encoding. Bytes that don't decode become U+FFFD.
-fn decode_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
-    if let Some((encoding, bom)) = Encoding::for_bom(bytes) {
-        return encoding.decode_without_bom_handling(&bytes[bom..]).0;
-    }
-    // UTF-16 without a mark: text in it is mostly ASCII (timings, digits, line breaks), so one
-    // byte of each pair is zero far more often than any 8-bit encoding has zero bytes.
-    let zeros = |start: usize| bytes.iter().skip(start).step_by(2).filter(|&&b| b == 0).count();
-    let pairs = bytes.len() / 2;
-    if pairs > 0 && bytes.len().is_multiple_of(2) {
-        if zeros(1) * 3 > pairs && zeros(0) * 10 < pairs {
-            return UTF_16LE.decode_without_bom_handling(bytes).0;
-        }
-        if zeros(0) * 3 > pairs && zeros(1) * 10 < pairs {
-            return UTF_16BE.decode_without_bom_handling(bytes).0;
-        }
-    }
-    if let Some(text) = UTF_8.decode_without_bom_handling_and_without_replacement(bytes) {
-        return text;
-    }
-    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
-    detector.feed(bytes, true);
-    detector.guess(None, chardetng::Utf8Detection::Deny).decode_without_bom_handling(bytes).0
+/// Returns true if `line` has the `start --> end` shape of an SRT timing line.
+pub(super) fn looks_like_timing(line: &str) -> bool {
+    let Some((start, end)) = line.split_once("-->") else {
+        return false;
+    };
+    timestamp(start.trim()).is_some()
+        && timestamp(end.split_whitespace().next().unwrap_or("")).is_some()
 }
 
 fn cue(timing: &str, text: String) -> Result<SubtitleCue, &'static str> {
@@ -164,7 +78,7 @@ fn timestamp(s: &str) -> Option<Duration> {
     let (minutes, rest) = rest.split_once(':')?;
     let (seconds, fraction) = rest.split_once([',', '.'])?;
     let digits = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit());
-    if !digits(hours, 20) || !digits(minutes, 2) || !digits(seconds, 2) || !digits(fraction, 3) {
+    if !digits(hours, 20) || !digits(minutes, 2) || !digits(seconds, 2) {
         return None;
     }
     let minutes: u64 = minutes.parse().ok()?;
@@ -173,8 +87,7 @@ fn timestamp(s: &str) -> Option<Duration> {
         return None;
     }
     let whole = hours.parse::<u64>().ok()?.checked_mul(3600)?.checked_add(minutes * 60 + seconds)?;
-    // ",5" is half a second: the fraction's digits are its leading digits.
-    let millis = fraction.parse::<u32>().ok()? * 10u32.pow(3 - fraction.len() as u32);
+    let millis = parse_fraction_millis(fraction)?;
     Some(Duration::new(whole, millis * 1_000_000))
 }
 

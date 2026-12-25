@@ -90,24 +90,36 @@ fn seek_shows_frame_at_target_without_stale_frames() {
 
 #[test]
 fn sidecar_subtitles_follow_the_player_position() {
-    use alhazen_core::subtitle::SubtitleTrack;
+    use alhazen_core::subtitle::{SubtitleFormat, SubtitleTrack};
 
-    let track = SubtitleTrack::from_srt(
+    let srt = SubtitleTrack::parse(
         "00:00:00,000 --> 00:00:00,500\nfirst\n\n00:00:01,000 --> 00:00:02,000\nsecond",
     );
+    let vtt = SubtitleTrack::parse(
+        "WEBVTT\n\n00:00.000 --> 00:00.500\n<i>first</i>\n\n00:01.000 --> 00:02.000\n<v Alice>second &amp; end</v>",
+    );
+    assert_eq!(srt.format(), Some(SubtitleFormat::Srt));
+    assert_eq!(vtt.format(), Some(SubtitleFormat::WebVtt));
+
     let (player, clock) = open("av1.webm");
     wait_for("first frame", || player.current_frame());
-    let text = || track.active_at(player.position()).next().map(|cue| cue.text.as_str());
-    assert_eq!(text(), Some("first"));
+    let srt_text = || srt.active_at(player.position()).next().map(|cue| cue.text.as_str());
+    let vtt_plain = || vtt.active_at(player.position()).next().map(|cue| cue.plain_text());
+    assert_eq!(srt_text(), Some("first"));
+    assert_eq!(vtt_plain().as_deref(), Some("first"));
     player.set_speed(2.0);
     clock.advance(Duration::from_secs(1)); // Still paused.
-    assert_eq!(text(), Some("first"));
+    assert_eq!(srt_text(), Some("first"));
+    assert_eq!(vtt_plain().as_deref(), Some("first"));
     player.seek(Duration::from_millis(1500));
-    assert_eq!(text(), Some("second"));
+    assert_eq!(srt_text(), Some("second"));
+    assert_eq!(vtt_plain().as_deref(), Some("second & end"));
     player.seek(Duration::from_millis(750));
-    assert_eq!(text(), None);
+    assert_eq!(srt_text(), None);
+    assert_eq!(vtt_plain(), None);
     player.seek(Duration::ZERO);
-    assert_eq!(text(), Some("first"));
+    assert_eq!(srt_text(), Some("first"));
+    assert_eq!(vtt_plain().as_deref(), Some("first"));
 }
 
 #[test]
