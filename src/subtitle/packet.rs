@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::demux::{Codec, Packet};
 
-use super::ass::{self, DialogueText};
+use super::ass;
 use super::{SubtitleCue, decode_text, normalize_line_endings};
 
 /// Decodes one container subtitle [`Packet`] into zero, one, or more [`SubtitleCue`]s.
@@ -38,7 +38,7 @@ pub(super) fn decode_until(codec: &Codec, packet: &Packet, end: Duration) -> Vec
             .map(|text| SubtitleCue { start, end, text })
             .into_iter()
             .collect(),
-        Codec::Ass => decode_matroska_ass(&packet.data)
+        Codec::Ass => ass::decode_block(&packet.data, |text, _, _| text)
             .map(|text| SubtitleCue { start, end, text })
             .into_iter()
             .collect(),
@@ -65,7 +65,7 @@ pub(super) fn decode_until(codec: &Codec, packet: &Packet, end: Duration) -> Vec
 
 // A short UTF-8 sample ending in NUL (e.g. "Yes\0") can look like BOM-less
 // UTF-16 to a detector designed for whole files. tx3g UTF-16 carries a BOM.
-fn packet_text(bytes: &[u8]) -> Cow<'_, str> {
+pub(super) fn packet_text(bytes: &[u8]) -> Cow<'_, str> {
     match std::str::from_utf8(bytes) {
         Ok(text) => Cow::Borrowed(text.trim_start_matches('\u{feff}')),
         Err(_) => decode_text(bytes),
@@ -84,21 +84,6 @@ fn decode_plain_text(bytes: &[u8]) -> Option<String> {
         return None;
     }
     Some(trimmed.to_owned())
-}
-
-/// Decodes a Matroska `S_TEXT/ASS` / `S_TEXT/SSA` block payload:
-/// `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`.
-fn decode_matroska_ass(bytes: &[u8]) -> Option<String> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let decoded = packet_text(bytes);
-    let normalized = normalize_line_endings(decoded.trim_end_matches('\0'));
-    let text_field = normalized.splitn(9, ',').nth(8)?;
-    match ass::normalize_dialogue_text(text_field) {
-        DialogueText::Text(text) => Some(text),
-        DialogueText::Empty | DialogueText::NonText => None,
-    }
 }
 
 /// Decodes a 3GPP TS 26.245 / QuickTime `tx3g` sample: 2-byte big-endian text byte length

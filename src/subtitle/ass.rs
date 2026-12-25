@@ -1,4 +1,12 @@
 //! Advanced SubStation Alpha (`.ass`) and SubStation Alpha (`.ssa`) parser.
+//! Use [`Track`] for positioned text and style runs or [`SubtitleTrack::from_ass`]
+//! for the plain text timeline.
+
+mod layout;
+mod style;
+
+pub use layout::{Line, Run, Track};
+pub use style::{Margins, Style};
 
 use std::time::Duration;
 
@@ -13,11 +21,42 @@ struct EventColumns {
     end: usize,
     text: usize,
     count: usize,
+    layout: LayoutColumns,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LayoutColumns {
+    layer: Option<usize>,
+    style: Option<usize>,
+    left: Option<usize>,
+    right: Option<usize>,
+    vertical: Option<usize>,
+}
+
+pub(super) struct Fields<'a> {
+    layer: &'a str,
+    style: &'a str,
+    left: &'a str,
+    right: &'a str,
+    vertical: &'a str,
+}
+
+impl LayoutColumns {
+    fn read<'a>(self, fields: &[&'a str]) -> Fields<'a> {
+        let get = |column: Option<usize>| column.map_or("", |i| fields[i].trim());
+        Fields {
+            layer: get(self.layer), style: get(self.style), left: get(self.left),
+            right: get(self.right), vertical: get(self.vertical),
+        }
+    }
 }
 
 /// Standard ASS v4+ `[Events]` column layout, used when a file omits the `Format:` line:
 /// `Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`.
-const DEFAULT_ASS_COLUMNS: EventColumns = EventColumns { start: 1, end: 2, text: 9, count: 10 };
+const DEFAULT_ASS_COLUMNS: EventColumns = EventColumns {
+    start: 1, end: 2, text: 9, count: 10,
+    layout: LayoutColumns { layer: Some(0), style: Some(3), left: Some(5), right: Some(6), vertical: Some(7) },
+};
 
 /// Returns true if `input` (UTF-8, optional BOM already stripped or present) looks like an
 /// ASS/SSA script: its first non-empty, non-comment line is `[Script Info]`, or it starts with
@@ -53,11 +92,16 @@ pub(super) fn has_signature(input: &str) -> bool {
 }
 
 pub(super) fn parse(input: &str) -> SubtitleTrack {
+    let mut cues = Vec::new();
+    let skipped = parse_events(input, |cue, _| cues.push(cue));
+    SubtitleTrack::from_parts(Some(SubtitleFormat::Ass), cues, skipped)
+}
+
+fn parse_events(input: &str, mut emit: impl FnMut(SubtitleCue, Fields<'_>)) -> Vec<SubtitleError> {
     let normalized = normalize_line_endings(input.strip_prefix('\u{feff}').unwrap_or(input));
     let mut in_events = false;
     let mut saw_events = false;
     let mut columns: Option<EventColumns> = None;
-    let mut cues = Vec::new();
     let mut skipped = Vec::new();
 
     for (idx, line) in normalized.lines().enumerate() {
@@ -116,7 +160,7 @@ pub(super) fn parse(input: &str) -> SubtitleTrack {
 
         let cols = columns.unwrap_or(DEFAULT_ASS_COLUMNS);
         match parse_dialogue(value, cols) {
-            DialogueResult::Cue(cue) => cues.push(cue),
+            DialogueResult::Cue(cue, fields) => emit(cue, fields),
             DialogueResult::NonText => {}
             DialogueResult::Error(reason) => {
                 skipped.push(SubtitleError::new(Some(SubtitleFormat::Ass), line_no, reason));
@@ -132,7 +176,7 @@ pub(super) fn parse(input: &str) -> SubtitleTrack {
         ));
     }
 
-    SubtitleTrack::from_parts(Some(SubtitleFormat::Ass), cues, skipped)
+    skipped
 }
 
 fn parse_format(value: &str) -> Result<EventColumns, &'static str> {
@@ -140,6 +184,7 @@ fn parse_format(value: &str) -> Result<EventColumns, &'static str> {
     let mut end = None;
     let mut text = None;
     let mut count = 0usize;
+    let mut layout = LayoutColumns::default();
 
     for (i, col) in value.split(',').enumerate() {
         let name = col.trim();
@@ -149,6 +194,16 @@ fn parse_format(value: &str) -> Result<EventColumns, &'static str> {
             end = Some(i);
         } else if name.eq_ignore_ascii_case("text") {
             text = Some(i);
+        } else if name.eq_ignore_ascii_case("layer") {
+            layout.layer = Some(i);
+        } else if name.eq_ignore_ascii_case("style") {
+            layout.style = Some(i);
+        } else if name.eq_ignore_ascii_case("marginl") {
+            layout.left = Some(i);
+        } else if name.eq_ignore_ascii_case("marginr") {
+            layout.right = Some(i);
+        } else if name.eq_ignore_ascii_case("marginv") {
+            layout.vertical = Some(i);
         }
         count = i + 1;
     }
@@ -159,17 +214,17 @@ fn parse_format(value: &str) -> Result<EventColumns, &'static str> {
     if text + 1 != count {
         return Err("Format Text column must be last");
     }
-    Ok(EventColumns { start, end, text, count })
+    Ok(EventColumns { start, end, text, count, layout })
 }
 
-enum DialogueResult {
-    Cue(SubtitleCue),
+enum DialogueResult<'a> {
+    Cue(SubtitleCue, Fields<'a>),
     /// Vector drawing (`{\p1}...`) or pure inline comment/override with no visible text.
     NonText,
     Error(&'static str),
 }
 
-fn parse_dialogue(value: &str, cols: EventColumns) -> DialogueResult {
+fn parse_dialogue(value: &str, cols: EventColumns) -> DialogueResult<'_> {
     let fields: Vec<&str> = value.splitn(cols.count, ',').collect();
     if fields.len() < cols.count {
         return DialogueResult::Error("too few fields in Dialogue line");
@@ -188,11 +243,35 @@ fn parse_dialogue(value: &str, cols: EventColumns) -> DialogueResult {
     match normalize_dialogue_text(fields[cols.text]) {
         DialogueText::Empty => DialogueResult::Error("missing subtitle text"),
         DialogueText::NonText => DialogueResult::NonText,
-        DialogueText::Text(text) => DialogueResult::Cue(SubtitleCue { start, end, text }),
+        DialogueText::Text(text) => DialogueResult::Cue(SubtitleCue { start, end, text }, cols.layout.read(&fields)),
     }
 }
 
-pub(super) enum DialogueText {
+/// Decodes a Matroska `S_TEXT/ASS` / `S_TEXT/SSA` block payload:
+/// `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`.
+pub(super) fn decode_block<T>(
+    bytes: &[u8],
+    emit: impl FnOnce(String, Fields<'_>, &str) -> T,
+) -> Option<T> {
+    let decoded = super::packet::packet_text(bytes);
+    let normalized = normalize_line_endings(decoded.trim_end_matches('\0'));
+    let mut fields = normalized.splitn(9, ',');
+    let order = fields.next()?.trim();
+    let layout = Fields {
+        layer: fields.next()?.trim(),
+        style: fields.next()?.trim(),
+        left: fields.nth(1)?.trim(), // Skip Name.
+        right: fields.next()?.trim(),
+        vertical: fields.next()?.trim(),
+    };
+    // Skip Effect. The text field can contain commas.
+    match normalize_dialogue_text(fields.nth(1)?) {
+        DialogueText::Text(text) => Some(emit(text, layout, order)),
+        DialogueText::Empty | DialogueText::NonText => None,
+    }
+}
+
+enum DialogueText {
     Empty,
     NonText,
     Text(String),
@@ -204,7 +283,7 @@ pub(super) enum DialogueText {
 ///   in `{comment\tag}` so every remaining `{...}` block starts with `{\`.
 /// - Tracks `\p<n>` drawing mode; lines with only vector drawings or override/comment blocks
 ///   return `NonText` so callers get real dialogue without spurious skipped errors.
-pub(super) fn normalize_dialogue_text(raw: &str) -> DialogueText {
+fn normalize_dialogue_text(raw: &str) -> DialogueText {
     if raw.is_empty() {
         return DialogueText::Empty;
     }
@@ -282,33 +361,34 @@ pub(super) fn normalize_dialogue_text(raw: &str) -> DialogueText {
     }
 }
 
-/// Scans an ASS override body (such as `\pos(100,200)\p1` or `\p0`) and returns the last `\p<n>`
-/// drawing scale value set inside it, ignoring `\pos`, `\pbo`, and other `\p...` tags.
-pub(super) fn drawing_scale_update(tags: &str) -> Option<u32> {
-    let bytes = tags.as_bytes();
-    let mut i = 0;
-    let mut latest = None;
-
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'p') {
-            let digits_start = i + 2;
-            let mut j = digits_start;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            // `\p` followed by one or more digits and not immediately followed by an ASCII letter.
-            let next_is_letter = bytes.get(j).is_some_and(u8::is_ascii_alphabetic);
-            if j > digits_start && !next_is_letter {
-                let scale = tags[digits_start..j].parse::<u32>().unwrap_or(1);
-                latest = Some(scale);
-            }
-            i = j;
-            continue;
+// Ignore nested overrides in unsupported transforms such as \t(...\fs80).
+fn tags(body: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0usize;
+    body.split(move |c| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
         }
-        i += 1;
-    }
+        c == '\\' && depth == 0
+    }).skip(1).map(str::trim)
+}
 
-    latest
+fn drawing_scale(tag: &str) -> Option<u32> {
+    if tag.starts_with('r') {
+        return Some(0);
+    }
+    let value = tag.strip_prefix('p')?;
+    let end = value.bytes().take_while(u8::is_ascii_digit).count();
+    if end == 0 || value.as_bytes().get(end).is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    Some(value[..end].parse().unwrap_or(1))
+}
+
+/// The last drawing scale or reset, ignoring other tags such as \pos and \pbo.
+pub(super) fn drawing_scale_update(body: &str) -> Option<u32> {
+    tags(body).filter_map(drawing_scale).last()
 }
 
 /// Parses an ASS/SSA timestamp: `H:MM:SS.cc` (hours 1..=20 digits, minutes/seconds 1..=2 digits

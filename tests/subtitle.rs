@@ -166,6 +166,10 @@ fn mkv_block(track_num: u8, rel_ts: i16, payload: &[u8]) -> Vec<u8> {
 }
 
 fn synthetic_mkv_with_subtitles() -> Vec<u8> {
+    synthetic_mkv_with_extra_blocks(&[])
+}
+
+fn synthetic_mkv_with_extra_blocks(extra: &[u8]) -> Vec<u8> {
     let ebml_header = ebml_elem(0x1A45_DFA3, &ebml_elem(0x4282, b"matroska"));
 
     // Info: TimestampScale = 1_000_000 ns (1 ms per tick)
@@ -237,10 +241,47 @@ fn synthetic_mkv_with_subtitles() -> Vec<u8> {
     for data in [&palette[..], &object, &[0x80, 0, 0]] {
         cluster_body.extend(ebml_elem(0xA3, &mkv_block(3, 50, data)));
     }
+    cluster_body.extend_from_slice(extra);
 
     let cluster = ebml_elem(0x1F43_B675, &cluster_body);
     let segment = ebml_elem(0x1853_8067, &[info, tracks, cluster].concat());
     [ebml_header, segment].concat()
+}
+
+#[test]
+fn matroska_ass_uses_codec_private_read_order_and_inferred_end_times() {
+    use alhazen_core::subtitle::ass::Track;
+
+    let header = b"[Script Info]\nPlayResX: 640\nPlayResY: 360\n[V4+ Styles]\n\
+        Format: Name, Alignment, MarginL, Fontsize\nStyle: Caption,8,12,32\n";
+    let entry = [
+        ebml_uint(0xD7, 3), ebml_uint(0x83, 17), ebml_elem(0x86, b"S_TEXT/ASS"), ebml_elem(0x63A2, header),
+    ].concat();
+    let tracks = ebml_elem(0x1654_AE6B, &ebml_elem(0xAE, &entry));
+    let block = |ts, payload: &[u8]| ebml_elem(0xA3, &mkv_block(3, ts, payload));
+    let blocks = [
+        ebml_uint(0xE7, 0),
+        block(1000, b"2,3,Caption,,0,0,0,,Second"),
+        block(1000, br"1,3,Caption,,0,0,9,,{\move(0,0,100,50)}First, part"),
+        block(2000, br"3,3,Caption,,0,0,0,,{\p1}m 5 5"),
+        block(3000, b"4,0,Caption,,0,0,0,,No end"),
+    ].concat();
+    let segment = [tracks, ebml_elem(0x1F43_B675, &blocks)].concat();
+    let bytes = [ebml_elem(0x1A45_DFA3, &[]), ebml_elem(0x1853_8067, &segment)].concat();
+    let open = || MatroskaDemuxer::open(Box::new(MemorySource::new(bytes.clone(), "styled.mkv"))).unwrap();
+    let track = Track::extract(&mut open(), 3).unwrap().unwrap();
+    let plain = extract_track(&mut open(), 3).unwrap().unwrap();
+    assert_eq!(track.text().cues(), plain.track.cues());
+    assert_eq!(track.text().cues().len(), 2);
+    assert_eq!(track.resolution(), Some((640, 360)));
+    let lines = track.active_at(Duration::from_millis(1500));
+    assert_eq!(lines[0].runs[0].text, "First, part");
+    assert_eq!(lines[0].alignment, 8);
+    assert_eq!(lines[0].position, Some((50.0, 25.0)));
+    assert_eq!((lines[0].margins.left, lines[0].margins.vertical), (12, 9));
+    assert_eq!(lines[1].runs[0].text, "Second");
+    assert_eq!(lines[1].runs[0].style.size, Some(32.0));
+    assert!(track.active_at(Duration::from_secs(2)).is_empty());
 }
 
 #[test]
@@ -268,6 +309,45 @@ fn matroska_pgs_uses_composition_timing_across_blocks() {
     assert_eq!(region.bgra, [255; 4]);
     assert!(d.next_packet_for(info.id).unwrap().is_none());
     decoder.finish().unwrap();
+}
+
+#[test]
+fn indexed_matroska_pgs_expires_at_block_duration_and_can_rewind() {
+    use alhazen_core::subtitle::pgs::Track;
+
+    let source = MemorySource::new(synthetic_mkv_with_subtitles(), "bitmap.mkv");
+    let mut d = MatroskaDemuxer::open(Box::new(source)).unwrap();
+    assert!(Track::extract(&mut d, 1).unwrap().is_none());
+    assert!(Track::extract(&mut d, 99).unwrap().is_none());
+    let mut track = Track::extract(&mut d, 3).unwrap().unwrap();
+    for ms in [2000, 1500, 999, 1000, 1999, 2200, 1200] {
+        let result = track.active_at(Duration::from_millis(ms)).unwrap();
+        assert_eq!(result.is_some(), (1000..2000).contains(&ms));
+        if let Some(display) = result {
+            assert_eq!(display.regions[0].bgra, [255; 4]);
+        }
+    }
+}
+
+#[test]
+fn short_pgs_replacement_permanently_supersedes_the_previous_display() {
+    use alhazen_core::subtitle::pgs::Track;
+
+    // Reposition the previous object at 1500 ms. PCS and END share a single block.
+    let update = [0x16, 0, 19, 7, 128, 4, 56, 0x10, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 24, 0, 8, 0x80, 0, 0];
+    let block = ebml_elem(0xA1, &mkv_block(3, 500, &update));
+    let group = ebml_elem(0xA0, &[block, ebml_uint(0x9B, 100)].concat());
+    let source = MemorySource::new(synthetic_mkv_with_extra_blocks(&group), "replacement.mkv");
+    let mut d = MatroskaDemuxer::open(Box::new(source)).unwrap();
+    let mut track = Track::extract(&mut d, 3).unwrap().unwrap();
+    let at = Duration::from_millis;
+    let first = track.active_at(at(1499)).unwrap().unwrap();
+    assert_eq!(first.end, Some(at(1500)));
+    assert_eq!(first.regions[0].x, 12);
+    assert_eq!(track.active_at(at(1500)).unwrap().unwrap().regions[0].x, 24);
+    assert!(track.active_at(at(1600)).unwrap().is_none());
+    assert!(track.active_at(at(1900)).unwrap().is_none());
+    assert_eq!(track.active_at(at(1450)).unwrap().unwrap().regions[0].x, 12);
 }
 
 #[test]

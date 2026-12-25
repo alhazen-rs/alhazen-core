@@ -69,14 +69,18 @@ impl CueIndex {
         })
     }
 
-    pub fn active_at<'a>(&'a self, cues: &'a [SubtitleCue], position: Duration) -> impl Iterator<Item = &'a SubtitleCue> {
+    pub fn active_indices<'a>(&'a self, cues: &'a [SubtitleCue], position: Duration) -> impl Iterator<Item = usize> + 'a {
         self.blocks(position)
             .flat_map(move |block| {
                 let start = block * BLOCK;
-                &cues[start..(start + BLOCK).min(cues.len())]
+                start..(start + BLOCK).min(cues.len())
             })
-            .take_while(move |cue| cue.start <= position)
-            .filter(move |cue| position < cue.end)
+            .take_while(move |&i| cues[i].start <= position)
+            .filter(move |&i| position < cues[i].end)
+    }
+
+    pub fn active_at<'a>(&'a self, cues: &'a [SubtitleCue], position: Duration) -> impl Iterator<Item = &'a SubtitleCue> {
+        self.active_indices(cues, position).map(|i| &cues[i])
     }
 }
 

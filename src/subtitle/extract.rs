@@ -67,6 +67,16 @@ pub struct EmbeddedSubtitleTrack {
     pub track: SubtitleTrack,
 }
 
+/// Validate the requested ID before consuming any packets from a dedicated reader.
+pub(super) fn subtitle_stream(reader: &dyn Demuxer, id: u32) -> Result<Option<&StreamInfo>> {
+    let mut streams = reader.streams().iter().filter(|stream| stream.id == id);
+    let Some(stream) = streams.next() else { return Ok(None) };
+    if streams.next().is_some() {
+        return Err(Error::Demux(format!("ambiguous subtitle stream ID {id}")));
+    }
+    Ok((stream.kind == StreamKind::Subtitle).then_some(stream))
+}
+
 /// Whole-track extraction can resolve a missing duration from the next block in display
 /// order (RFC 9559 §5.1.3.5.3). Keep timestamps even for clear samples and non-text events.
 struct TrackBuilder {
@@ -92,20 +102,31 @@ impl TrackBuilder {
     }
 
     fn finish(mut self) -> EmbeddedSubtitleTrack {
-        if self.cues.iter().any(|cue| cue.end == cue.start) {
-            self.starts.sort_unstable();
-            self.cues.retain_mut(|cue| {
-                if cue.end == cue.start {
-                    let next = self.starts.partition_point(|&t| t <= cue.start);
-                    let Some(&end) = self.starts.get(next) else { return false };
-                    cue.end = end;
-                }
-                true
-            });
-        }
+        resolve_durations(&mut self.cues, self.starts, |cue| cue);
         let track = SubtitleTrack::from_parts(self.info.format(), self.cues, Vec::new());
         EmbeddedSubtitleTrack { info: self.info, track }
     }
+}
+
+/// Keep format-specific metadata attached when an untimed final cue is dropped.
+pub(super) fn resolve_durations<T>(
+    items: &mut Vec<T>,
+    mut starts: Vec<Duration>,
+    cue: impl Fn(&mut T) -> &mut SubtitleCue,
+) {
+    if !items.iter_mut().map(&cue).any(|c| c.end == c.start) {
+        return;
+    }
+    starts.sort_unstable();
+    items.retain_mut(|item| {
+        let c = cue(item);
+        if c.end == c.start {
+            let next = starts.partition_point(|&t| t <= c.start);
+            let Some(&end) = starts.get(next) else { return false };
+            c.end = end;
+        }
+        true
+    });
 }
 
 /// A pull-based scan of a separate demuxer. No background work is started.

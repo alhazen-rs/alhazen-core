@@ -1,7 +1,7 @@
 //! Blu-ray Presentation Graphics (PGS). Feed one Matroska track to a [`Decoder`]
 //! or open a `.sup` sidecar with [`SupReader`]. Both yield complete display
-//! replacements, including explicit clears. Keep only the displays needed for
-//! playback. No playback clock, text conversion or rendering is involved.
+//! replacements, including explicit clears. For random access use [`Track`].
+//! No playback clock, text conversion or rendering is involved.
 //!
 //! ```
 //! use alhazen_core::{Result, demux::Demuxer, subtitle::pgs::{Decoder, Display}};
@@ -19,6 +19,7 @@
 
 mod object;
 mod sup;
+mod track;
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -27,11 +28,13 @@ use crate::demux::Packet;
 use crate::{Error, Result};
 use object::Objects;
 pub use sup::SupReader;
+pub use track::Track;
 
 // Bound both the decoded index cache and the total area expanded per display.
 // Repeated references to one image must not bypass the output limit.
 const MAX_PIXELS: usize = 16 * 1024 * 1024;
 const PCS: u8 = 0x16;
+const END: u8 = 0x80;
 type Palette = [[u8; 4]; 256];
 
 /// At `start` replace all previous regions in order. An empty list clears the screen.
@@ -107,7 +110,7 @@ impl Decoder {
             self.reset();
             self.source = Some(source);
         }
-        let result = self.block(packet);
+        let result = self.decode(&packet.data, packet.pts, packet.duration);
         if result.is_err() {
             self.reset();
         }
@@ -128,23 +131,25 @@ impl Decoder {
         Ok(())
     }
 
-    fn block(&mut self, packet: &Packet) -> Result<Option<Display>> {
-        let mut data = packet.data.as_slice();
+    fn decode(&mut self, data: &[u8], pts: Duration, duration: Option<Duration>) -> Result<Option<Display>> {
+        self.block(data, pts, duration)?.map(|pcs| self.compose(&pcs)).transpose()
+    }
+
+    // Seeking can rebuild the graphics state without expanding intermediate displays to BGRA.
+    fn block(&mut self, mut data: &[u8], pts: Duration, duration: Option<Duration>) -> Result<Option<Composition>> {
         loop {
-            let kind = byte(&mut data)?;
-            let len = usize::from(word(&mut data)?);
-            let body = data.split_off(..len).ok_or_else(|| invalid("short segment"))?;
-            let display = self.segment(kind, body, packet.pts, packet.duration)?;
+            let (kind, body) = take_segment(&mut data)?;
+            let complete = self.segment(kind, body, pts, duration)?;
             if data.is_empty() {
-                return Ok(display);
+                return Ok(complete);
             }
-            if display.is_some() {
+            if complete.is_some() {
                 return Err(invalid("trailing data after END"));
             }
         }
     }
 
-    fn segment(&mut self, kind: u8, mut data: &[u8], pts: Duration, duration: Option<Duration>) -> Result<Option<Display>> {
+    fn segment(&mut self, kind: u8, mut data: &[u8], pts: Duration, duration: Option<Duration>) -> Result<Option<Composition>> {
         if kind == PCS {
             self.begin(data, pts, duration)?;
             return Ok(None);
@@ -174,13 +179,11 @@ impl Decoder {
                     return Err(invalid("trailing window data"));
                 }
             }
-            0x80 => {
+            END => {
                 if !data.is_empty() || self.objects.incomplete() {
                     return Err(invalid("invalid END or unfinished object"));
                 }
-                let display = self.compose(pcs)?;
-                self.pending = None;
-                return Ok(Some(display));
+                return Ok(self.pending.take());
             }
             _ => return Err(invalid("unknown segment")),
         }
@@ -188,18 +191,8 @@ impl Decoder {
     }
 
     fn begin(&mut self, mut data: &[u8], start: Duration, duration: Option<Duration>) -> Result<()> {
-        let width = word(&mut data)?;
-        let height = word(&mut data)?;
-        let _frame_rate = byte(&mut data)?;
-        let _number = word(&mut data)?;
-        let state = byte(&mut data)?;
-        let palette_update = byte(&mut data)? & 0x80 != 0;
-        let palette = byte(&mut data)?;
-        let count = byte(&mut data)?;
-        if width == 0 || height == 0 {
-            return Err(invalid("empty presentation plane"));
-        }
-        if state & 0xc0 != 0 {
+        let header = Header::read(&mut data)?;
+        if header.independent {
             // Epoch starts and acquisition points can be decoded independently.
             self.windows.clear();
             self.palettes.clear();
@@ -208,10 +201,10 @@ impl Decoder {
         } else if self.pending.is_some() {
             return Err(invalid("missing END segment"));
         }
-        if !palette_update || count != 0 {
+        if !header.palette_update || header.count != 0 {
             self.placements.clear();
         }
-        for _ in 0..count {
+        for _ in 0..header.count {
             let id = word(&mut data)?;
             let window = byte(&mut data)?;
             let flags = byte(&mut data)?;
@@ -224,7 +217,7 @@ impl Decoder {
             return Err(invalid("trailing composition data"));
         }
         let end = duration.map(|d| start.saturating_add(d));
-        self.pending = Some(Composition { start, end, width, height, palette });
+        self.pending = Some(Composition { start, end, width: header.width, height: header.height, palette: header.palette });
         Ok(())
     }
 
@@ -294,6 +287,39 @@ fn bgra(y: u8, cr: u8, cb: u8, alpha: u8, hd: bool) -> [u8; 4] {
     let (r, gu, gv, b) = if hd { (459, 55, 136, 541) } else { (409, 100, 208, 516) };
     let channel = |c: i32| ((y + c + 128) >> 8).clamp(0, 255) as u8;
     [channel(b * cb), channel(-gu * cb - gv * cr), channel(r * cr), alpha]
+}
+
+struct Header {
+    width: u16,
+    height: u16,
+    independent: bool,
+    palette_update: bool,
+    palette: u8,
+    count: u8,
+}
+
+impl Header {
+    fn read(data: &mut &[u8]) -> Result<Self> {
+        let width = word(data)?;
+        let height = word(data)?;
+        if width == 0 || height == 0 {
+            return Err(invalid("empty presentation plane"));
+        }
+        let _frame_rate = byte(data)?;
+        let _number = word(data)?;
+        let independent = byte(data)? & 0xc0 != 0;
+        let palette_update = byte(data)? & 0x80 != 0;
+        let palette = byte(data)?;
+        let count = byte(data)?;
+        Ok(Self { width, height, independent, palette_update, palette, count })
+    }
+}
+
+fn take_segment<'a>(data: &mut &'a [u8]) -> Result<(u8, &'a [u8])> {
+    let kind = byte(data)?;
+    let len = usize::from(word(data)?);
+    let body = data.split_off(..len).ok_or_else(|| invalid("short segment"))?;
+    Ok((kind, body))
 }
 
 fn byte(data: &mut &[u8]) -> Result<u8> {

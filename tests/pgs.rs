@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use alhazen_core::demux::Packet;
-use alhazen_core::subtitle::pgs::{Decoder, SupReader};
+use alhazen_core::subtitle::pgs::{Decoder, SupReader, Track};
 
 fn segment(kind: u8, data: &[u8]) -> Vec<u8> {
     let mut out = vec![kind];
@@ -194,4 +194,67 @@ fn sup_reader_reports_truncation_once_and_stops() {
     assert!(SupReader::new(bad.as_slice()).next().unwrap().is_err());
     let clear = SupReader::new(complete.as_slice()).next().unwrap().unwrap();
     assert_eq!(clear.start, Duration::from_secs(1));
+}
+
+fn sup_set(pts: u32, pcs: Vec<u8>, parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = sup(pts, &pcs);
+    for part in parts {
+        bytes.extend(sup(0, part));
+    }
+    bytes.extend(sup(0, END));
+    bytes
+}
+
+#[test]
+fn indexed_sup_seeks_rebuild_palette_and_object_state() {
+    let bytes = [
+        sup_set(90_000, pcs(0x80, false, &[PLACE]), &[colors(), object(1, 1, &[1, 0, 0])]),
+        sup_set(180_000, pcs(0, true, &[]), &[segment(0x14, &[2, 1, 1, 16, 128, 128, 64])]),
+        sup_set(270_000, pcs(0, false, &[]), &[]),
+        sup_set(360_000, pcs(0, false, &[PLACE]), &[]),
+        sup_set(450_000, pcs(0x40, false, &[PLACE]), &[colors(), object(1, 1, &[2, 0, 0])]),
+    ].concat();
+    let mut track = Track::from_sup(bytes.as_slice()).unwrap();
+    let at = Duration::from_millis;
+    let dark = [0, 0, 0, 64];
+    for (ms, expected) in [
+        (4500, Some(dark)), (3000, None), (1500, Some(WHITE)), (999, None),
+        (2000, Some(dark)), (1999, Some(WHITE)), (5000, Some(RED)), (4000, Some(dark)),
+        (6000, Some(RED)), (1000, Some(WHITE)),
+    ] {
+        let actual = track.active_at(at(ms)).unwrap().map(|d| d.regions[0].bgra.as_slice());
+        assert_eq!(actual, expected.as_ref().map(|p| p.as_slice()), "at {ms} ms");
+    }
+    let first = track.active_at(at(1200)).unwrap().unwrap();
+    assert_eq!(first.end, Some(at(2000)));
+    let pixels = first.regions[0].bgra.as_ptr();
+    assert_eq!(track.active_at(at(1900)).unwrap().unwrap().regions[0].bgra.as_ptr(), pixels);
+    assert_eq!(track.active_at(at(5000)).unwrap().unwrap().end, None);
+}
+
+#[test]
+fn indexed_sup_keeps_decode_order_at_equal_timestamps_and_unwraps_pts() {
+    let first = u32::MAX - 44_999;
+    let bytes = [
+        sup_set(first, pcs(0x80, false, &[PLACE]), &[colors(), object(1, 1, &[1, 0, 0])]),
+        sup_set(first, pcs(0, true, &[]), &[segment(0x14, &[2, 1, 1, 63, 240, 102, 128])]),
+        sup_set(45_000, pcs(0, false, &[]), &[]),
+    ].concat();
+    let start = SupReader::new(bytes.as_slice()).next().unwrap().unwrap().start;
+    let mut track = Track::from_sup(bytes.as_slice()).unwrap();
+    assert_eq!(track.active_at(start).unwrap().unwrap().regions[0].bgra, RED);
+    assert!(track.active_at(start + Duration::from_secs(1)).unwrap().is_none());
+}
+
+#[test]
+fn index_rejects_truncated_sets_and_recovers_at_independent_compositions() {
+    let bad = sup_set(90_000, pcs(0x80, false, &[PLACE]), &[colors(), object(1, 1, &[0, 2, 0, 0])]);
+    let good = sup_set(180_000, pcs(0x40, false, &[PLACE]), &[colors(), object(1, 1, &[1, 0, 0])]);
+    assert!(Track::from_sup(&good[..good.len() - 13]).is_err());
+    assert!(Track::from_sup([good.clone(), bad.clone()].concat().as_slice()).is_err());
+    let mut track = Track::from_sup([bad, good].concat().as_slice()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(track.active_at(Duration::from_secs(2)).unwrap().unwrap().regions[0].bgra, WHITE);
+        assert!(track.active_at(Duration::from_secs(1)).is_err());
+    }
 }

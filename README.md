@@ -235,6 +235,22 @@ uses the next later timestamp on the same track in display order (RFC 9559 §5.1
 This includes empty clearing samples. An explicit zero duration stays empty. A final
 cue without a known end is omitted. Single-packet decoding requires a positive duration.
 
+#### Styled ASS and SSA
+
+For positioned text, use `subtitle::ass::Track::parse_bytes(&bytes)` for a sidecar
+or `subtitle::ass::Track::extract(&mut demuxer, id)?` for a Matroska track with
+its script header. `track.text()` provides the ordinary text timeline and diagnostics.
+
+Call `track.active_at(player.position())` to get lines in drawing order. Each
+line borrows styled text runs. Scale its anchor and margins from the script
+resolution (`track.resolution()` when available) to the video rectangle.
+An explicit `\pos` or `\move` sets the position of the alignment point.
+Multiply the straight RGBA alpha values by `line.opacity` for `\fad` and `\fade`.
+The host selects fonts, shapes and wraps text, and handles collisions. Vector
+drawings, karaoke timing and animated style transforms are unsupported.
+
+#### HLS WebVTT
+
 For HLS, refresh `player.subtitle_renditions()` when the variant changes. Call
 `player.fetch_subtitle_track(&rendition)` on a worker thread to download one playlist snapshot.
 This uses the main clock for discontinuities already observed by the player. Later ones fall
@@ -267,6 +283,14 @@ from the display dimensions to the video rectangle. Pixels are BGRA with straigh
 alpha. Each region carries its own forced-display flag. After seeking, discard
 queued displays, reset the decoder and feed it from an epoch start or acquisition
 point at or before the target. The decoder keeps only the current graphics state.
+
+For random access to a finite track, use `subtitle::pgs::Track::from_sup(reader)?`
+or `subtitle::pgs::Track::extract(&mut demuxer, info.id)?`. Build the index on a
+worker. It retains the compressed track in memory. Query
+`track.active_at(player.position())?` to borrow the current display, including
+after a backward seek. Clear the overlay on `None`. Repeated queries reuse the
+same bitmap until the display changes. A seek may decode earlier objects and
+palette updates from the nearest independent composition.
 
 ## Supported formats
 

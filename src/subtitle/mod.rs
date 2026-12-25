@@ -12,7 +12,7 @@
 //! assert!(track.skipped().is_empty());
 //! ```
 
-mod ass;
+pub mod ass;
 mod extract;
 mod index;
 mod packet;
@@ -280,6 +280,10 @@ impl SubtitleTrack {
         skipped: Vec<SubtitleError>,
     ) -> Self {
         cues.sort_by_key(|cue| cue.start);
+        Self::from_sorted(format, cues, skipped)
+    }
+
+    fn from_sorted(format: Option<SubtitleFormat>, cues: Vec<SubtitleCue>, skipped: Vec<SubtitleError>) -> Self {
         let index = CueIndex::build(&cues);
         Self { format, cues, index, skipped }
     }
