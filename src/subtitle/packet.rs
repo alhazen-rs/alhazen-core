@@ -1,70 +1,12 @@
-//! Container-embedded subtitle packet decoding and extraction through the [`Demuxer`] port.
-//!
-//! Container adapters (`MatroskaDemuxer`, `Mp4Demuxer`, …) expose subtitle [`StreamInfo`] and
-//! [`Packet`]s with `pts` and `duration`, without knowing subtitle text formats. This module owns
-//! decoding those packets into [`SubtitleCue`]s and populating [`SubtitleTrack`]s.
+//! Decode a single container packet. Track selection and timing across packets live in extract.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::time::Duration;
 
-use crate::Result;
-use crate::demux::{Codec, Demuxer, Packet, StreamInfo, StreamKind};
+use crate::demux::{Codec, Packet};
 
 use super::ass::{self, DialogueText};
-use super::{SubtitleCue, SubtitleFormat, SubtitleTrack, decode_text, normalize_line_endings};
-
-/// Metadata describing an embedded subtitle track reported by a container [`Demuxer`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SubtitleTrackInfo {
-    /// Container-level track id (`StreamInfo::id`).
-    pub id: u32,
-    pub codec: Codec,
-    pub language: Option<String>,
-    pub name: Option<String>,
-    pub default: bool,
-    pub forced: bool,
-}
-
-impl SubtitleTrackInfo {
-    /// Extracts subtitle track metadata from `stream`, returning `None` for non-subtitle streams.
-    pub fn from_stream(stream: &StreamInfo) -> Option<Self> {
-        if stream.kind != StreamKind::Subtitle {
-            return None;
-        }
-        Some(Self {
-            id: stream.id,
-            codec: stream.codec.clone(),
-            language: stream.language.clone(),
-            name: stream.name.clone(),
-            default: stream.default,
-            forced: stream.forced,
-        })
-    }
-
-    /// Whether this track's codec is a supported text subtitle format that can be decoded into
-    /// [`SubtitleCue`]s (as opposed to bitmap formats such as PGS or VobSub).
-    pub fn is_text(&self) -> bool {
-        matches!(self.codec, Codec::SubRip | Codec::WebVtt | Codec::Ass | Codec::Tx3g)
-    }
-
-    /// Corresponding [`SubtitleFormat`] when directly representable as a text sidecar format.
-    pub fn format(&self) -> Option<SubtitleFormat> {
-        match self.codec {
-            Codec::SubRip => Some(SubtitleFormat::Srt),
-            Codec::WebVtt => Some(SubtitleFormat::WebVtt),
-            Codec::Ass => Some(SubtitleFormat::Ass),
-            _ => None,
-        }
-    }
-}
-
-/// An embedded subtitle track extracted from a container, pairing its stream metadata with its
-/// decoded [`SubtitleTrack`] (empty for non-text/bitmap tracks).
-#[derive(Debug)]
-pub struct EmbeddedSubtitleTrack {
-    pub info: SubtitleTrackInfo,
-    pub track: SubtitleTrack,
-}
+use super::{SubtitleCue, decode_text, normalize_line_endings};
 
 /// Decodes one container subtitle [`Packet`] into zero, one, or more [`SubtitleCue`]s.
 ///
@@ -75,7 +17,8 @@ pub struct EmbeddedSubtitleTrack {
 /// - MP4 / QuickTime 3GPP Timed Text `tx3g` / `text` (`Codec::Tx3g`)
 ///
 /// Packets without a positive `duration`, empty clearing samples (`tx3g` length 0, MP4 `vtte`),
-/// ASS vector-drawing-only packets, and unsupported bitmap codecs return an empty `Vec`.
+/// ASS vector-drawing-only packets, and bitmap codecs return an empty `Vec`.
+/// For Matroska PGS use [`super::pgs::Decoder`].
 pub fn decode_packet(codec: &Codec, packet: &Packet) -> Vec<SubtitleCue> {
     let Some(duration) = packet.duration.filter(|d| !d.is_zero()) else {
         return Vec::new();
@@ -85,7 +28,11 @@ pub fn decode_packet(codec: &Codec, packet: &Packet) -> Vec<SubtitleCue> {
     if end <= start {
         return Vec::new();
     }
+    decode_until(codec, packet, end)
+}
 
+pub(super) fn decode_until(codec: &Codec, packet: &Packet, end: Duration) -> Vec<SubtitleCue> {
+    let start = packet.pts;
     match codec {
         Codec::SubRip => decode_plain_text(&packet.data)
             .map(|text| SubtitleCue { start, end, text })
@@ -114,70 +61,6 @@ pub fn decode_packet(codec: &Codec, packet: &Packet) -> Vec<SubtitleCue> {
             .collect(),
         _ => Vec::new(),
     }
-}
-
-/// Extracts all embedded subtitle tracks from the current position in a single pass.
-/// This consumes packets through EOF. Use a separate demuxer for playback.
-///
-/// All subtitle tracks (including bitmap tracks with `info.is_text() == false` and an empty
-/// [`SubtitleTrack`]) are returned in container order. When no text subtitle tracks exist, no
-/// packets are read.
-pub fn extract_tracks(demuxer: &mut dyn Demuxer) -> Result<Vec<EmbeddedSubtitleTrack>> {
-    let mut tracks = Vec::new();
-    let mut text_by_stream = HashMap::new();
-
-    for stream in demuxer.streams() {
-        if let Some(info) = SubtitleTrackInfo::from_stream(stream) {
-            let idx = tracks.len();
-            let format = info.format();
-            if info.is_text() {
-                text_by_stream.insert(info.id, idx);
-            }
-            tracks.push(EmbeddedSubtitleTrack { info, track: SubtitleTrack::empty(format) });
-        }
-    }
-
-    if text_by_stream.is_empty() {
-        return Ok(tracks);
-    }
-
-    while let Some(packet) = demuxer.next_packet()? {
-        if let Some(&idx) = text_by_stream.get(&packet.stream) {
-            let embedded = &mut tracks[idx];
-            for cue in decode_packet(&embedded.info.codec, &packet) {
-                embedded.track.push_cue(cue);
-            }
-        }
-    }
-
-    Ok(tracks)
-}
-
-/// Extracts a single embedded subtitle track matching `track_id` (`StreamInfo::id`).
-/// Returns `Ok(None)` if no subtitle track has that id. For a text track this reads from
-/// the current position through EOF, including packets on other streams.
-pub fn extract_track(demuxer: &mut dyn Demuxer, track_id: u32) -> Result<Option<EmbeddedSubtitleTrack>> {
-    let Some(info) = demuxer
-        .streams()
-        .iter()
-        .find(|s| s.id == track_id)
-        .and_then(SubtitleTrackInfo::from_stream)
-    else {
-        return Ok(None);
-    };
-
-    let mut track = SubtitleTrack::empty(info.format());
-    if !info.is_text() {
-        return Ok(Some(EmbeddedSubtitleTrack { info, track }));
-    }
-
-    while let Some(packet) = demuxer.next_packet_for(track_id)? {
-        for cue in decode_packet(&info.codec, &packet) {
-            track.push_cue(cue);
-        }
-    }
-
-    Ok(Some(EmbeddedSubtitleTrack { info, track }))
 }
 
 // A short UTF-8 sample ending in NUL (e.g. "Yes\0") can look like BOM-less

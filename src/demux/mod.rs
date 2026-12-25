@@ -261,6 +261,13 @@ pub struct Packet {
     pub generation: u64,
 }
 
+/// One step of a filtered read. A skipped block is progress, even on a sparse stream.
+pub enum PacketStep {
+    Packet(Packet),
+    Skipped,
+    End,
+}
+
 pub trait Demuxer: Send {
     fn streams(&self) -> &[StreamInfo];
     /// `Ok(None)` at end of stream.
@@ -268,12 +275,27 @@ pub trait Demuxer: Send {
     /// Consumes packets up to and including the next packet with this stream ID.
     /// Indexed demuxers can skip unrelated payloads without reading them.
     fn next_packet_for(&mut self, stream: u32) -> Result<Option<Packet>> {
-        while let Some(packet) = self.next_packet()? {
-            if packet.stream == stream {
-                return Ok(Some(packet));
+        self.next_packet_matching(&|id| id == stream)
+    }
+    /// Like [`Self::next_packet_for`] for a set of streams. The predicate must be stable:
+    /// it can be called on a block header before the payload is read, or on each laced frame.
+    fn next_packet_matching(&mut self, accepts: &dyn Fn(u32) -> bool) -> Result<Option<Packet>> {
+        loop {
+            match self.scan_packet(accepts)? {
+                PacketStep::Packet(packet) => return Ok(Some(packet)),
+                PacketStep::Skipped => continue,
+                PacketStep::End => return Ok(None),
             }
         }
-        Ok(None)
+    }
+    /// Advance one unit without searching indefinitely for a matching stream. By default
+    /// this reads one packet. Containers may skip a sample or a whole block by its header.
+    fn scan_packet(&mut self, accepts: &dyn Fn(u32) -> bool) -> Result<PacketStep> {
+        Ok(match self.next_packet()? {
+            Some(p) if accepts(p.stream) => PacketStep::Packet(p),
+            Some(_) => PacketStep::Skipped,
+            None => PacketStep::End,
+        })
     }
     /// Repositions so the next video packet is a keyframe at or before `target`.
     /// Returns that keyframe's timestamp (or the closest position reached).

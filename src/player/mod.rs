@@ -636,6 +636,12 @@ impl Player {
         self.hls.as_ref().ok_or(Error::Unsupported("not an HLS stream"))?.fetch_subtitle_track(rendition)
     }
 
+    /// A caller-driven WebVTT playlist for live HLS. Refresh it off the playback thread.
+    #[cfg(feature = "hls")]
+    pub fn subtitle_playlist(&self, rendition: &crate::hls::SubtitleRendition) -> Result<crate::hls::SubtitlePlaylist> {
+        Ok(self.hls.as_ref().ok_or(Error::Unsupported("not an HLS stream"))?.subtitle_playlist(rendition))
+    }
+
     /// HLS: switches to another of `audio_renditions()`. On VOD the new audio is heard at once
     /// (playback restarts from the current position); live streams switch where the stream has
     /// been read up to, a few seconds ahead.

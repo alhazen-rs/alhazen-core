@@ -3,7 +3,7 @@
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::time::Duration;
 
-use super::{Codec, Demuxer, Metadata, Packet, PcmFormat, StreamInfo, StreamKind};
+use super::{Codec, Demuxer, Metadata, Packet, PacketStep, PcmFormat, StreamInfo, StreamKind};
 use crate::source::{CachedSource, MediaSource, cache};
 use crate::{Error, Result};
 
@@ -244,12 +244,13 @@ impl Demuxer for Mp4Demuxer {
         self.metadata.as_ref()
     }
 
-    fn next_packet_for(&mut self, stream: u32) -> Result<Option<Packet>> {
+    fn scan_packet(&mut self, accepts: &dyn Fn(u32) -> bool) -> Result<PacketStep> {
         // The index is in memory. Avoid reading every video frame for a subtitle scan.
-        while self.samples.get(self.cursor).is_some_and(|s| s.stream != stream) {
+        if self.samples.get(self.cursor).is_some_and(|s| !accepts(s.stream)) {
             self.cursor += 1;
+            return Ok(PacketStep::Skipped);
         }
-        self.next_packet()
+        Ok(self.next_packet()?.map_or(PacketStep::End, PacketStep::Packet))
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
@@ -267,7 +268,10 @@ impl Demuxer for Mp4Demuxer {
         Ok(Some(Packet {
             stream: s.stream,
             pts: s.pts,
-            duration: (!s.duration.is_zero()).then_some(s.duration),
+            // A zero sample duration is explicit in the index, not an omitted BlockDuration.
+            duration: (!s.duration.is_zero()
+                || self.streams.iter().any(|t| t.id == s.stream && t.kind == StreamKind::Subtitle))
+                .then_some(s.duration),
             keyframe: s.keyframe,
             data,
             generation: 0,
@@ -898,6 +902,16 @@ mod tests {
 
     fn sample(stream: u32, offset: u64, size: u64) -> SampleRef {
         SampleRef { stream, offset, size, pts: Duration::ZERO, dts: Duration::ZERO, duration: Duration::ZERO, keyframe: false }
+    }
+
+    #[test]
+    fn zero_length_subtitle_samples_do_not_extend_to_the_next_timestamp() {
+        let source = FileSource::open("tests/fixtures/text_tracks.mp4").unwrap();
+        let mut d = Mp4Demuxer::open(Box::new(source)).unwrap();
+        let first = d.samples.iter_mut().find(|s| s.stream == 42).unwrap();
+        first.duration = Duration::ZERO;
+        let track = crate::subtitle::extract_track(&mut d, 42).unwrap().unwrap();
+        assert!(track.track.cues().is_empty());
     }
 
     #[test]

@@ -14,7 +14,7 @@ use super::abr::Abr;
 use super::http::Fetcher;
 use super::playlist::{self, Playlist, Rendition, VariantStream};
 use super::segment::SegmentDemuxer;
-use super::subtitles::SubtitleRendition;
+use super::subtitles::{SubtitlePlaylist, SubtitleRendition};
 use super::timeline::{Role, Timeline};
 use super::track::{SegmentData, Start, Track, TrackConfig, TrackEvent};
 use crate::backend::Registry;
@@ -99,8 +99,16 @@ impl HlsControl {
     /// Blocking, one-shot download using the main timeline known at the time of the call.
     /// No network I/O is performed under the timeline lock.
     pub fn fetch_subtitle_track(&self, rendition: &SubtitleRendition) -> Result<crate::subtitle::SubtitleTrack> {
-        let offsets = self.subtitle_offsets.lock().unwrap().clone();
-        super::subtitles::fetch_with_offsets(&rendition.uri, offsets)
+        super::subtitles::fetch_with_offsets(&rendition.uri, self.subtitle_clock())
+    }
+
+    /// Follow a subtitle rendition on the main clock. No I/O until the first refresh.
+    pub fn subtitle_playlist(self: &Arc<Self>, rendition: &SubtitleRendition) -> SubtitlePlaylist {
+        SubtitlePlaylist::with_clock(rendition.uri.clone(), Arc::downgrade(self))
+    }
+
+    pub(super) fn subtitle_clock(&self) -> HashMap<u64, i128> {
+        self.subtitle_offsets.lock().unwrap().clone()
     }
 
     /// Switches to another of `audio_renditions()`.
@@ -682,6 +690,23 @@ mod tests {
             events: Mutex::new(None),
             shutdown: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn subtitle_clock_can_arrive_after_the_final_playlist() {
+        let server = crate::hls::test_server::Server::dir("tests/fixtures/hls");
+        server.set_body("subs.m3u8", "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nbody.vtt\n#EXT-X-ENDLIST\n");
+        server.set_body("body.vtt", "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00.000,MPEGTS:1080000\n\n00:01.000 --> 00:02.000\nHi\n");
+        let c = Arc::new(control(0));
+        let url = Url::parse(&server.url("subs.m3u8")).unwrap();
+        let mut live = SubtitlePlaylist::with_clock(url, Arc::downgrade(&c));
+        assert_eq!(live.refresh().unwrap(), None);
+        assert_eq!(live.track().cues()[0].start, Duration::from_secs(1));
+        c.subtitle_offsets.lock().unwrap().insert(0, -10_000_000_000);
+        assert_eq!(live.refresh().unwrap(), None);
+        assert_eq!(live.track().cues()[0].start, Duration::from_secs(3));
+        assert_eq!(server.hits("subs.m3u8"), 1);
+        assert_eq!(server.hits("body.vtt"), 1);
     }
 
     #[test]

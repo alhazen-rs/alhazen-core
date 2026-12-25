@@ -31,7 +31,7 @@ impl VttTimestampMap {
 }
 
 /// One parsed WebVTT file or HLS WebVTT segment, including any `X-TIMESTAMP-MAP` header.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct VttSegment {
     pub timestamp_map: Option<VttTimestampMap>,
     pub cues: Vec<SubtitleCue>,
@@ -68,6 +68,11 @@ impl HlsVttAssembler {
     /// Set the main rendition's timeline offset before adding any cues for this sequence.
     pub fn set_mpegts_offset(&mut self, discontinuity_seq: u64, offset_nanos: i128) {
         self.mpegts_offsets.insert(discontinuity_seq, offset_nanos);
+    }
+
+    #[cfg(feature = "hls")]
+    pub(crate) fn mpegts_offset(&self, discontinuity_seq: u64) -> Option<i128> {
+        self.mpegts_offsets.get(&discontinuity_seq).copied()
     }
 
     /// Merges one WebVTT segment at `segment_start` in `discontinuity_seq`.

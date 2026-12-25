@@ -99,7 +99,7 @@ impl MediaPlaylist {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
     pub uri: Url,
     pub duration: Duration,

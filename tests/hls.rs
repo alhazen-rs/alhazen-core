@@ -564,4 +564,97 @@ fn subtitle_fetch_uses_the_main_raw_clock_even_with_nonzero_discontinuity_sequen
     let track = control.fetch_subtitle_track(rendition).unwrap();
     assert_eq!(track.cues()[0].start, Duration::from_secs(3));
     assert!(track.active_at(Duration::from_secs(1)).next().is_none());
+
+    let mut live = control.subtitle_playlist(rendition);
+    assert_eq!(live.refresh().unwrap(), None);
+    assert_eq!(live.track().cues(), track.cues());
+}
+
+#[test]
+fn subtitle_live_window_reuses_segments_and_keeps_the_clock_when_it_slides() {
+    let server = Server::dir(root());
+    server.redirect("stable.m3u8", "live/subs.m3u8");
+    let playlist = |start, body: &str| format!(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:{start}\n#EXT-X-MAP:URI=\"init.vtt\"\n{body}"
+    );
+    server.set_body("live/init.vtt", "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00.000,MPEGTS:900000");
+    server.set_body("live/subs.m3u8", playlist(30, "#EXTINF:4,\na.vtt\n#EXTINF:4,\nb.vtt\n"));
+    server.set_body("live/a.vtt", "00:01.000 --> 00:02.000\nOld\n\n00:03.000 --> 00:05.000\nAcross\n");
+    server.set_body("live/b.vtt", "00:03.000 --> 00:05.000\nAcross\n\n00:07.000 --> 00:09.000\nBridge\n");
+    server.set_body("live/c.vtt", "00:07.000 --> 00:09.000\nBridge\n\n00:10.000 --> 00:11.000\nNew\n");
+    let mut live = alhazen_core::hls::SubtitlePlaylist::new(Url::parse(&server.url("stable.m3u8")).unwrap());
+    assert_eq!(server.hits("stable.m3u8"), 0);
+    assert_eq!(live.refresh().unwrap(), Some(Duration::from_secs(4)));
+    assert_eq!(live.track().cues().len(), 3);
+    assert_eq!(live.refresh().unwrap(), Some(Duration::from_secs(2)));
+    server.set_body("live/subs.m3u8", playlist(31, "#EXTINF:4,\nb.vtt\n#EXTINF:4,\nc.vtt\n#EXT-X-ENDLIST\n"));
+    server.fail("live/c.vtt", 400, 1);
+    assert!(live.refresh().is_err());
+    assert_eq!(live.track().cues()[0].text, "Old");
+    assert_eq!(live.refresh().unwrap(), None);
+    let cues = live.track().cues();
+    assert_eq!(cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["Across", "Bridge", "New"]);
+    assert_eq!(cues[0].start, Duration::from_secs(3));
+    assert_eq!(cues[2].start, Duration::from_secs(10));
+    assert_eq!(live.track().active_at(Duration::from_secs(8)).count(), 1);
+    assert_eq!(live.refresh().unwrap(), None);
+    assert_eq!(server.hits("stable.m3u8"), 4);
+    assert_eq!(server.hits("live/init.vtt"), 1);
+    assert_eq!(server.hits("live/a.vtt"), 1);
+    assert_eq!(server.hits("live/b.vtt"), 1);
+    assert_eq!(server.hits("live/c.vtt"), 2);
+}
+
+#[test]
+fn subtitle_event_append_and_byte_range_replacement() {
+    let server = Server::dir(root());
+    let header = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-TARGETDURATION:4\n";
+    let one = "WEBVTT\n\n00:01.000 --> 00:03.000\nOne\n";
+    let two = "WEBVTT\n\n00:05.000 --> 00:07.000\nTwo\n";
+    let three = "WEBVTT\n\n00:05.000 --> 00:07.000\nThree\n";
+    server.set_body("data.vtt", format!("{one}{two}{three}"));
+    let range = |len, offset| format!("#EXTINF:4,\n#EXT-X-BYTERANGE:{len}@{offset}\ndata.vtt\n");
+    let first = range(one.len(), 0);
+    let second = range(two.len(), one.len());
+    let replacement = range(three.len(), one.len() + two.len());
+    let mut live = alhazen_core::hls::SubtitlePlaylist::new(Url::parse(&server.url("event.m3u8")).unwrap());
+    server.set_body("event.m3u8", format!("{header}{first}"));
+    assert!(live.refresh().unwrap().is_some());
+    server.set_body("event.m3u8", header);
+    assert!(live.refresh().unwrap().is_some());
+    assert_eq!(live.track().cues()[0].text, "One");
+    server.set_body("event.m3u8", format!("{header}{first}{second}"));
+    assert!(live.refresh().unwrap().is_some());
+    assert_eq!(live.track().cues().len(), 2);
+    assert_eq!(live.track().cues()[1].text, "Two");
+    server.set_body("event.m3u8", format!("{header}{first}{replacement}#EXT-X-ENDLIST\n"));
+    assert_eq!(live.refresh().unwrap(), None);
+    assert_eq!(live.track().cues()[1].text, "Three");
+    assert_eq!(server.hits("data.vtt"), 3);
+}
+
+#[test]
+fn subtitle_live_restart_and_discontinuity_reanchor_new_segments() {
+    let server = Server::dir(root());
+    let set = |seq, disc, file: &str, ticks, text: &str| {
+        server.set_body("live.m3u8", format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:{seq}\n#EXT-X-DISCONTINUITY-SEQUENCE:{disc}\n#EXTINF:5,\n{file}\n"
+        ));
+        server.set_body(file, format!(
+            "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00.000,MPEGTS:{ticks}\n\n00:01.000 --> 00:02.000\n{text}\n"
+        ));
+    };
+    let mut live = alhazen_core::hls::SubtitlePlaylist::new(Url::parse(&server.url("live.m3u8")).unwrap());
+    for (seq, disc, file, ticks, text, at) in [
+        (99, 3, "a.vtt", 900000, "First", 1),
+        (100, 4, "b.vtt", 90000, "Break", 6),
+        (0, 4, "b.vtt", 0, "Restart", 11),
+        (1, 4, "c.vtt", 450000, "Next", 16),
+    ] {
+        set(seq, disc, file, ticks, text);
+        assert!(live.refresh().unwrap().is_some());
+        assert_eq!(live.track().cues().len(), 1);
+        assert_eq!(live.track().cues()[0].text, text);
+        assert_eq!(live.track().cues()[0].start, Duration::from_secs(at));
+    }
 }

@@ -1,0 +1,197 @@
+//! Hand-built Blu-ray graphics segments. No external fixtures or decoder.
+
+use std::time::Duration;
+
+use alhazen_core::demux::Packet;
+use alhazen_core::subtitle::pgs::{Decoder, SupReader};
+
+fn segment(kind: u8, data: &[u8]) -> Vec<u8> {
+    let mut out = vec![kind];
+    out.extend((data.len() as u16).to_be_bytes());
+    out.extend(data);
+    out
+}
+
+fn packet(data: Vec<u8>) -> Packet {
+    Packet { stream: 3, generation: 0, pts: Duration::from_secs(2), duration: None, keyframe: false, data }
+}
+
+const PLACE: &[u8] = &[0, 7, 0, 0, 0, 20, 0, 15];
+const END: &[u8] = &[0x80, 0, 0];
+const WHITE: [u8; 4] = [255; 4];
+const RED: [u8; 4] = [0, 1, 255, 128];
+
+fn pcs(state: u8, update: bool, placements: &[&[u8]]) -> Vec<u8> {
+    let mut data = vec![7, 128, 4, 56, 0x10, 0, 1, state, u8::from(update) << 7, 2, placements.len() as u8];
+    for item in placements {
+        data.extend(*item);
+    }
+    segment(0x16, &data)
+}
+
+fn colors() -> Vec<u8> {
+    segment(0x14, &[2, 0, 1, 235, 128, 128, 255, 2, 63, 240, 102, 128])
+}
+
+fn object(width: u16, height: u16, pixels: &[u8]) -> Vec<u8> {
+    let mut data = vec![0, 7, 1, 0xc0, 0, 0, (pixels.len() + 4) as u8];
+    data.extend(width.to_be_bytes());
+    data.extend(height.to_be_bytes());
+    data.extend(pixels);
+    segment(0x15, &data)
+}
+
+fn display(image: Vec<u8>) -> Packet {
+    packet([pcs(0x80, false, &[PLACE]), colors(), image, END.to_vec()].concat())
+}
+
+#[test]
+fn fragmented_object_is_published_only_at_end() {
+    let mut decoder = Decoder::default();
+    let first = segment(0x15, &[0, 7, 1, 0x80, 0, 0, 10, 0, 3, 0, 1, 1, 0, 0x82]);
+    let last = segment(0x15, &[0, 7, 1, 0x40, 2, 0, 0]);
+    for part in [pcs(0x80, false, &[PLACE]), colors(), first, last] {
+        assert!(decoder.push(&packet(part)).unwrap().is_none());
+    }
+    let result = decoder.push(&packet(END.to_vec())).unwrap().unwrap();
+    assert_eq!(result.end, None);
+    assert_eq!(result.regions[0].bgra, [WHITE, RED, RED].concat());
+    decoder.finish().unwrap();
+}
+
+#[test]
+fn short_and_extended_runs_stay_on_their_row() {
+    let image = object(67, 2, &[0, 3, 0, 0xc0, 64, 1, 0, 0, 0, 0x40, 64, 0, 0x83, 2, 0, 0]);
+    let result = Decoder::default().push(&display(image)).unwrap().unwrap();
+    let pixels = &result.regions[0].bgra;
+    assert_eq!(pixels.len(), 67 * 2 * 4);
+    assert_eq!(&pixels[..12], &[0; 12]);
+    assert_eq!(&pixels[12..268], &WHITE.repeat(64));
+    assert_eq!(&pixels[268..524], &[0; 256]);
+    assert_eq!(&pixels[524..], &RED.repeat(3));
+}
+
+#[test]
+fn sparse_palette_update_reuses_objects_then_empty_composition_clears() {
+    let mut decoder = Decoder::default();
+    let original = decoder.push(&display(object(2, 1, &[1, 2, 0, 0]))).unwrap().unwrap();
+    let update = segment(0x14, &[2, 1, 1, 16, 128, 128, 64]);
+    let mut change = packet([pcs(0, true, &[]), update, END.to_vec()].concat());
+    change.pts = Duration::from_secs(3);
+    let updated = decoder.push(&change).unwrap().unwrap();
+    assert_eq!(original.regions[0].bgra, [WHITE, RED].concat());
+    assert_eq!(updated.start, change.pts);
+    assert_eq!(updated.regions[0].bgra, [[0, 0, 0, 64], RED].concat());
+    let clear = packet([pcs(0, false, &[]), END.to_vec()].concat());
+    assert!(decoder.push(&clear).unwrap().unwrap().regions.is_empty());
+}
+
+#[test]
+fn crops_then_clips_to_windows_and_plane_in_composition_order() {
+    let cropped = [0, 7, 0, 0xc0, 0, 20, 0, 15, 0, 1, 0, 0, 0, 2, 0, 2];
+    let right = [0, 7, 1, 0, 7, 127, 0, 0];
+    let windows = segment(0x17, &[2, 0, 0, 21, 0, 16, 0, 1, 0, 1, 1, 7, 127, 0, 0, 0, 1, 0, 2]);
+    let image = object(3, 2, &[1, 1, 1, 0, 0, 1, 1, 2, 0, 0]);
+    let data = [pcs(0x80, false, &[&cropped, &right]), windows, colors(), image, END.to_vec()].concat();
+    let result = Decoder::default().push(&packet(data)).unwrap().unwrap();
+    assert_eq!(result.regions.len(), 2);
+    let first = &result.regions[0];
+    assert!(first.forced);
+    assert_eq!((first.x, first.y, first.width, first.height), (21, 16, 1, 1));
+    assert_eq!(first.bgra, RED);
+    let second = &result.regions[1];
+    assert!(!second.forced);
+    assert_eq!((second.x, second.width), (1919, 1));
+    assert_eq!(second.bgra, WHITE.repeat(2));
+}
+
+#[test]
+fn stream_generation_and_epoch_boundaries_discard_old_images() {
+    let initial = display(object(1, 1, &[1, 0, 0]));
+    for case in 0..5 {
+        let mut decoder = Decoder::default();
+        decoder.push(&initial).unwrap();
+        let state = match case { 0 => 0x80, 1 => 0x40, _ => 0 };
+        let mut reuse = packet([pcs(state, false, &[PLACE]), colors(), END.to_vec()].concat());
+        match case {
+            2 => reuse.generation += 1,
+            3 => reuse.stream += 1,
+            4 => decoder.reset(),
+            _ => {}
+        }
+        assert!(decoder.push(&reuse).is_err());
+        assert!(decoder.push(&initial).unwrap().is_some());
+    }
+}
+
+#[test]
+fn corrupt_input_fails_without_publishing_or_leaking_state() {
+    let initial = display(object(1, 1, &[1, 0, 0]));
+    let mut decoder = Decoder::default();
+    for bad in [
+        object(1, 1, &[0, 2, 0, 0]),
+        object(1, 1, &[0, 0]),
+        object(1, 1, &[0, 0x81]),
+        object(1, 2, &[1, 1, 0, 0]),
+        object(u16::MAX, u16::MAX, &[1]),
+        segment(0x15, &[0, 7, 1, 0x40, 1]),
+        segment(0x15, &[0, 7, 1, 0x80, 0, 0, 9, 0, 1, 0, 1, 1]),
+        segment(0x15, &[0, 7, 1, 0xc0, 0, 0, 9, 0, 1, 0, 1, 1]),
+        segment(0x14, &[2, 0, 1, 235]),
+    ] {
+        assert!(decoder.push(&initial).unwrap().is_some());
+        assert!(decoder.push(&display(bad)).is_err());
+        let reuse = packet([pcs(0, false, &[PLACE]), END.to_vec()].concat());
+        assert!(decoder.push(&reuse).is_err());
+    }
+    for len in 0..initial.data.len() {
+        let mut decoder = Decoder::default();
+        if let Ok(result) = decoder.push(&packet(initial.data[..len].to_vec())) {
+            assert!(result.is_none());
+            assert!(decoder.finish().is_err());
+        }
+    }
+}
+
+fn sup(pts: u32, segment: &[u8]) -> Vec<u8> {
+    let mut out = b"PG".to_vec();
+    out.extend(pts.to_be_bytes());
+    out.extend([0; 4]);
+    out.extend(segment);
+    out
+}
+
+#[test]
+fn sup_reader_uses_only_composition_pts_across_rollover() {
+    let bytes = [
+        sup(u32::MAX - 44_999, &pcs(0x80, false, &[PLACE])),
+        sup(0, &colors()),
+        sup(u32::MAX, &object(1, 1, &[2, 0, 0])),
+        sup(1, END),
+        sup(45_000, &pcs(0, false, &[])),
+        sup(45_000, END),
+    ].concat();
+    let mut reader = SupReader::new(bytes.as_slice());
+    let image = reader.next().unwrap().unwrap();
+    let clear = reader.next().unwrap().unwrap();
+    assert_eq!(image.regions[0].bgra, RED);
+    assert!(clear.regions.is_empty());
+    assert_eq!(clear.start - image.start, Duration::from_secs(1));
+    assert!(reader.next().is_none());
+}
+
+#[test]
+fn sup_reader_reports_truncation_once_and_stops() {
+    let pcs = sup(90_000, &pcs(0, false, &[]));
+    let complete = [pcs, sup(0, END)].concat();
+    for len in 1..complete.len() {
+        let mut reader = SupReader::new(&complete[..len]);
+        assert!(reader.next().unwrap().is_err());
+        assert!(reader.next().is_none());
+    }
+    let mut bad = complete.clone();
+    bad[0] = 0;
+    assert!(SupReader::new(bad.as_slice()).next().unwrap().is_err());
+    let clear = SupReader::new(complete.as_slice()).next().unwrap().unwrap();
+    assert_eq!(clear.start, Duration::from_secs(1));
+}

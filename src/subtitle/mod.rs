@@ -1,4 +1,4 @@
-//! External text subtitles (SRT, WebVTT, and ASS/SSA). Query the track at
+//! Sidecar and embedded subtitles. For bitmap subtitles, see [`pgs`]. Query a text track at
 //! [`Player::position`](crate::Player::position) whenever you draw, including after a seek or a
 //! playback speed change.
 //!
@@ -13,11 +13,17 @@
 //! ```
 
 mod ass;
+mod extract;
+mod index;
 mod packet;
+pub mod pgs;
 mod srt;
 mod vtt;
 
-pub use packet::{EmbeddedSubtitleTrack, SubtitleTrackInfo, decode_packet, extract_track, extract_tracks};
+pub use extract::{
+    EmbeddedSubtitleTrack, SubtitleScan, SubtitleTrackInfo, extract_track, extract_tracks, extract_tracks_matching,
+};
+pub use packet::decode_packet;
 pub use vtt::{HlsVttAssembler, VttSegment, VttTimestampMap};
 
 /// Parses one WebVTT file or HLS WebVTT segment, returning its `X-TIMESTAMP-MAP` header (if
@@ -34,6 +40,8 @@ pub fn parse_vtt_segment_bytes(bytes: &[u8]) -> VttSegment {
 use std::borrow::Cow;
 use std::fmt;
 use std::time::Duration;
+
+use self::index::CueIndex;
 
 /// Text subtitle container format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -140,9 +148,7 @@ impl std::error::Error for SubtitleError {}
 pub struct SubtitleTrack {
     format: Option<SubtitleFormat>,
     cues: Vec<SubtitleCue>,
-    // The latest end time up to and including each cue. End times themselves
-    // need not be sorted: a short cue can sit inside a much longer one.
-    latest_end: Vec<Duration>,
+    index: CueIndex,
     skipped: Vec<SubtitleError>,
 }
 
@@ -224,7 +230,7 @@ impl SubtitleTrack {
     /// An empty subtitle track ready for incremental [`Self::push_cue`] updates (used for
     /// container-embedded tracks and streaming subtitles).
     pub fn empty(format: Option<SubtitleFormat>) -> Self {
-        Self { format, cues: Vec::new(), latest_end: Vec::new(), skipped: Vec::new() }
+        Self { format, cues: Vec::new(), index: CueIndex::default(), skipped: Vec::new() }
     }
 
     /// Appends or inserts a cue while keeping the timeline index sorted for [`Self::active_at`].
@@ -234,19 +240,13 @@ impl SubtitleTrack {
             return;
         }
         if self.cues.last().is_none_or(|last| last.start <= cue.start) {
-            let latest = self.latest_end.last().copied().unwrap_or(Duration::ZERO).max(cue.end);
             self.cues.push(cue);
-            self.latest_end.push(latest);
+            self.index.appended(&self.cues);
             return;
         }
         let pos = self.cues.partition_point(|existing| existing.start <= cue.start);
         self.cues.insert(pos, cue);
-        let mut latest = pos.checked_sub(1).map_or(Duration::ZERO, |i| self.latest_end[i]);
-        self.latest_end.insert(pos, Duration::ZERO);
-        for i in pos..self.cues.len() {
-            latest = latest.max(self.cues[i].end);
-            self.latest_end[i] = latest;
-        }
+        self.index = CueIndex::build(&self.cues);
     }
 
     /// Like [`Self::push_cue`], but ignores an exact `(start, end, text)` duplicate already in
@@ -270,7 +270,7 @@ impl SubtitleTrack {
     /// Removes all cues and skipped diagnostics from the track.
     pub fn clear(&mut self) {
         self.cues.clear();
-        self.latest_end.clear();
+        self.index = CueIndex::default();
         self.skipped.clear();
     }
 
@@ -280,15 +280,8 @@ impl SubtitleTrack {
         skipped: Vec<SubtitleError>,
     ) -> Self {
         cues.sort_by_key(|cue| cue.start);
-        let mut latest = Duration::ZERO;
-        let latest_end = cues
-            .iter()
-            .map(|cue| {
-                latest = latest.max(cue.end);
-                latest
-            })
-            .collect();
-        Self { format, cues, latest_end, skipped }
+        let index = CueIndex::build(&cues);
+        Self { format, cues, index, skipped }
     }
 
     /// The detected or explicitly requested format, or `None` for empty/unrecognized input passed
@@ -310,8 +303,7 @@ impl SubtitleTrack {
     /// All cues visible at this media position, in the same order as [`Self::cues`].
     /// Queries allocate nothing and can run in any order.
     pub fn active_at(&self, position: Duration) -> impl Iterator<Item = &SubtitleCue> {
-        let past = self.latest_end.partition_point(|&end| end <= position);
-        self.cues[past..].iter().take_while(move |cue| cue.start <= position).filter(move |cue| position < cue.end)
+        self.index.active_at(&self.cues, position)
     }
 }
 

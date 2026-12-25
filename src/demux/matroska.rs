@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::ebml::{EbmlReader, Header, id};
 use super::metadata::{CoverPick, Field, MAX_PICTURE, MAX_TEXT};
-use super::{Codec, Demuxer, Metadata, Packet, StreamInfo, StreamKind};
+use super::{Codec, Demuxer, Metadata, Packet, PacketStep, StreamInfo, StreamKind};
 use crate::source::MediaSource;
 use crate::{Error, Result};
 
@@ -549,6 +549,68 @@ impl MatroskaDemuxer {
             });
         }
     }
+
+    fn read_block(&mut self, h: Header, wanted: Option<&dyn Fn(u32) -> bool>) -> Result<Option<Vec<u8>>> {
+        let size = known(h)?;
+        // Only skip within a known local file. Seeking past EOF can hide a truncated block.
+        // If the track number straddles the buffer boundary, use the ordinary packet path.
+        if let Some(wanted) = wanted
+            && self.r.source().byte_len().is_some_and(|len| size <= len.saturating_sub(h.data_start))
+            && let Some((track, _)) = slice_vint(self.r.peek(size)?)
+            && !wanted(track as u32)
+            // After a seek, queue_block must see the first video keyframe even if filtered out.
+            && !(self.need_keyframe && self.video_track == Some(track as u32))
+        {
+            self.r.skip(size)?;
+            return Ok(None);
+        }
+        Ok(Some(self.r.read_bytes(size)?))
+    }
+
+    /// Read one element, queuing any frames it contains. A block group is a single
+    /// unit because its duration and references can follow the block itself.
+    fn read_element(&mut self, skip: Option<&dyn Fn(u32) -> bool>) -> Result<bool> {
+        let Some(h) = self.r.read_header()? else {
+            if let Some(end) = self.segment_end
+                && self.r.position() < end
+            {
+                return Err(demux("file ends before the end of its Segment (truncated?)"));
+            }
+            return Ok(false);
+        };
+        match h.id {
+            // Descend into clusters without skipping them.
+            id::CLUSTER => {}
+            id::TIMESTAMP => self.cluster_ts = self.r.read_uint(known(h)?)?,
+            id::SIMPLE_BLOCK => {
+                if let Some(data) = self.read_block(h, skip)? {
+                    self.queue_block(data, None, None);
+                }
+            }
+            id::BLOCK_GROUP => {
+                let end = h.data_start + known(h)?;
+                let (mut block, mut has_reference, mut block_duration) = (None, false, None);
+                while self.r.position() < end {
+                    let c = self.header()?;
+                    match c.id {
+                        id::BLOCK => block = self.read_block(c, skip)?,
+                        id::BLOCK_DURATION => block_duration = Some(self.r.read_uint(known(c)?)?),
+                        id::REFERENCE_BLOCK => {
+                            has_reference = true;
+                            self.r.skip(known(c)?)?;
+                        }
+                        _ => self.r.skip(known(c)?)?,
+                    }
+                }
+                if let Some(data) = block {
+                    let dur = block_duration.map(|t| self.ticks_to_duration(t as i64));
+                    self.queue_block(data, Some(!has_reference), dur);
+                }
+            }
+            _ => self.r.skip(known(h)?)?,
+        }
+        Ok(true)
+    }
 }
 
 impl Demuxer for MatroskaDemuxer {
@@ -561,52 +623,29 @@ impl Demuxer for MatroskaDemuxer {
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
-        loop {
-            if let Some(p) = self.pending.pop_front() {
-                return Ok(Some(p));
-            }
-            let Some(h) = self.r.read_header()? else {
-                if let Some(end) = self.segment_end
-                    && self.r.position() < end
-                {
-                    return Err(demux("file ends before the end of its Segment (truncated?)"));
-                }
+        self.r.set_sparse(false);
+        while self.pending.is_empty() {
+            if !self.read_element(None)? {
                 return Ok(None);
-            };
-            match h.id {
-                // Descend into clusters without skipping them.
-                id::CLUSTER => {}
-                id::TIMESTAMP => self.cluster_ts = self.r.read_uint(known(h)?)?,
-                id::SIMPLE_BLOCK => {
-                    let data = self.r.read_bytes(known(h)?)?;
-                    self.queue_block(data, None, None);
-                }
-                id::BLOCK_GROUP => {
-                    let end = h.data_start + known(h)?;
-                    let (mut block, mut has_reference, mut block_duration) = (None, false, None);
-                    while self.r.position() < end {
-                        let c = self.header()?;
-                        match c.id {
-                            id::BLOCK => block = Some(self.r.read_bytes(known(c)?)?),
-                            id::BLOCK_DURATION => block_duration = Some(self.r.read_uint(known(c)?)?),
-                            id::REFERENCE_BLOCK => {
-                                has_reference = true;
-                                self.r.skip(known(c)?)?;
-                            }
-                            _ => self.r.skip(known(c)?)?,
-                        }
-                    }
-                    if let Some(data) = block {
-                        let dur = block_duration.map(|t| self.ticks_to_duration(t as i64));
-                        self.queue_block(data, Some(!has_reference), dur);
-                    }
-                }
-                _ => self.r.skip(known(h)?)?,
             }
         }
+        Ok(self.pending.pop_front())
+    }
+
+    fn scan_packet(&mut self, accepts: &dyn Fn(u32) -> bool) -> Result<PacketStep> {
+        let local = self.r.is_seekable() && self.r.source().is_local();
+        self.r.set_sparse(local);
+        if self.pending.is_empty() && !self.read_element(local.then_some(accepts))? {
+            return Ok(PacketStep::End);
+        }
+        Ok(match self.pending.pop_front() {
+            Some(p) if accepts(p.stream) => PacketStep::Packet(p),
+            _ => PacketStep::Skipped,
+        })
     }
 
     fn seek(&mut self, target: Duration) -> Result<Duration> {
+        self.r.set_sparse(false);
         if !self.r.is_seekable() {
             return Err(Error::Seek(format!("{} is not seekable", self.r.source().description())));
         }
@@ -822,6 +861,50 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn filtered_reads_preserve_the_playback_cursor_after_seek() {
+        let mut d = open("tests/fixtures/av1_with_audio.webm");
+        let audio = d.streams().iter().find(|s| s.kind == StreamKind::Audio).unwrap().id;
+        d.seek(Duration::ZERO).unwrap();
+        let key = d.next_packet_for(1).unwrap().unwrap();
+        assert!(key.keyframe);
+        let next_audio = d.next_packet_for(audio).unwrap().unwrap();
+        let following = d.next_packet_for(1).unwrap().unwrap();
+        assert!(!following.keyframe);
+
+        // Read through the same keyframe while selecting audio, then resume unfiltered.
+        d.seek(Duration::ZERO).unwrap();
+        loop {
+            let packet = d.next_packet_for(audio).unwrap().unwrap();
+            if packet.pts == next_audio.pts {
+                assert_eq!(packet.data, next_audio.data);
+                break;
+            }
+        }
+        let got = std::iter::from_fn(|| d.next_packet().unwrap()).find(|p| p.stream == 1).unwrap();
+        assert_eq!((got.pts, got.data), (following.pts, following.data));
+    }
+
+    #[test]
+    fn filtered_reads_do_not_return_leftover_laced_frames() {
+        let mut d = open("tests/fixtures/laced_vorbis.webm");
+        let first = d.next_packet().unwrap().unwrap();
+        assert!(!d.pending.is_empty());
+        assert!(d.next_packet_for(first.stream + 1).unwrap().is_none());
+        assert!(d.next_packet().unwrap().is_none());
+    }
+
+    #[test]
+    fn skipping_a_truncated_block_is_an_error_even_with_unknown_segment_size() {
+        let mut d = open("tests/fixtures/av1.webm");
+        let first = d.next_packet().unwrap().unwrap();
+        let mut bytes = std::fs::read("tests/fixtures/av1.webm").unwrap();
+        bytes.truncate(d.r.position() as usize - 1);
+        let mut d = MatroskaDemuxer::open(Box::new(crate::source::MemorySource::new(bytes, "cut.webm"))).unwrap();
+        d.segment_end = None;
+        assert!(d.next_packet_for(first.stream + 1).is_err());
     }
 
     #[test]

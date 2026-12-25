@@ -6,7 +6,7 @@ mod subtitles;
 pub(crate) mod timeline;
 
 pub use demuxer::{AudioRendition, HlsControl, HlsDemuxer, Variant, VariantInfo};
-pub use subtitles::{SubtitleRendition, fetch_subtitle_track};
+pub use subtitles::{SubtitlePlaylist, SubtitleRendition, fetch_subtitle_track};
 pub(crate) mod abr;
 pub(crate) mod crypto;
 pub(crate) mod segment;

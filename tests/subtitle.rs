@@ -7,8 +7,8 @@ use alhazen_core::demux::{Codec, MatroskaDemuxer};
 use alhazen_core::source::MemorySource;
 use alhazen_core::subtitle::{
     EmbeddedSubtitleTrack, HlsVttAssembler, SrtError, SubtitleCue, SubtitleError, SubtitleFormat,
-    SubtitleTrack, SubtitleTrackInfo, VttSegment, VttTimestampMap, extract_track, extract_tracks,
-    parse_vtt_segment_bytes,
+    SubtitleScan, SubtitleTrack, SubtitleTrackInfo, VttSegment, VttTimestampMap, extract_track, extract_tracks,
+    extract_tracks_matching, parse_vtt_segment_bytes,
 };
 
 #[test]
@@ -20,6 +20,8 @@ fn subtitle_types_are_send_and_sync() {
     assert_send_sync::<SubtitleFormat>();
     assert_send_sync::<SubtitleTrackInfo>();
     assert_send_sync::<EmbeddedSubtitleTrack>();
+    fn assert_send<T: Send>() {}
+    assert_send::<SubtitleScan<'_>>();
     assert_send_sync::<VttTimestampMap>();
     assert_send_sync::<VttSegment>();
     assert_send_sync::<HlsVttAssembler>();
@@ -131,6 +133,8 @@ fn ebml_vint_size(n: usize) -> Vec<u8> {
         vec![(0x80 | n) as u8]
     } else if n < 0x3FFF {
         vec![(0x40 | (n >> 8)) as u8, (n & 0xFF) as u8]
+    } else if n < 0x1F_FFFF {
+        vec![0x20 | (n >> 16) as u8, (n >> 8) as u8, n as u8]
     } else {
         panic!("test element too large: {n}");
     }
@@ -222,14 +226,295 @@ fn synthetic_mkv_with_subtitles() -> Vec<u8> {
     bg3.extend_from_slice(&ebml_uint(0x9B, 2500));
     cluster_body.extend_from_slice(&ebml_elem(0xA0, &bg3));
 
-    // BlockGroup: Track 3 bitmap packet (ignored by text decoder)
-    let mut bg4 = ebml_elem(0xA1, &mkv_block(3, 0, &[0x16, 0x00, 0x01]));
+    // Track 3: a white pixel at (12, 8). The PCS has a duration, other
+    // segments have their own timestamps and no duration.
+    let pcs = [0x16, 0, 19, 7, 128, 4, 56, 0x10, 0, 0, 0x80, 0, 0, 1, 0, 1, 0, 0, 0, 12, 0, 8];
+    let mut bg4 = ebml_elem(0xA1, &mkv_block(3, 0, &pcs));
     bg4.extend_from_slice(&ebml_uint(0x9B, 1000));
     cluster_body.extend_from_slice(&ebml_elem(0xA0, &bg4));
+    let palette = [0x14, 0, 7, 0, 0, 1, 235, 128, 128, 255];
+    let object = [0x15, 0, 14, 0, 1, 0, 0xc0, 0, 0, 7, 0, 1, 0, 1, 1, 0, 0];
+    for data in [&palette[..], &object, &[0x80, 0, 0]] {
+        cluster_body.extend(ebml_elem(0xA3, &mkv_block(3, 50, data)));
+    }
 
     let cluster = ebml_elem(0x1F43_B675, &cluster_body);
     let segment = ebml_elem(0x1853_8067, &[info, tracks, cluster].concat());
     [ebml_header, segment].concat()
+}
+
+#[test]
+fn matroska_pgs_uses_composition_timing_across_blocks() {
+    use alhazen_core::demux::Demuxer;
+    use alhazen_core::subtitle::pgs::Decoder;
+
+    let source = MemorySource::new(synthetic_mkv_with_subtitles(), "bitmap.mkv");
+    let mut d = MatroskaDemuxer::open(Box::new(source)).unwrap();
+    let info = d.streams().iter().filter_map(SubtitleTrackInfo::from_stream).find(|t| t.is_pgs()).unwrap();
+    assert!(!info.is_text());
+    let mut decoder = Decoder::default();
+    for _ in 0..3 {
+        let packet = d.next_packet_for(info.id).unwrap().unwrap();
+        assert!(decoder.push(&packet).unwrap().is_none());
+    }
+    let end = d.next_packet_for(info.id).unwrap().unwrap();
+    let display = decoder.push(&end).unwrap().unwrap();
+    assert_eq!(display.start, Duration::from_secs(1));
+    assert_eq!(display.end, Some(Duration::from_secs(2)));
+    assert_eq!((display.width, display.height), (1920, 1080));
+    assert_eq!(display.regions.len(), 1);
+    let region = &display.regions[0];
+    assert_eq!((region.x, region.y, region.width, region.height), (12, 8, 1, 1));
+    assert_eq!(region.bgra, [255; 4]);
+    assert!(d.next_packet_for(info.id).unwrap().is_none());
+    decoder.finish().unwrap();
+}
+
+#[test]
+fn dropping_a_scan_stops_in_a_long_gap_between_subtitles() {
+    use alhazen_core::demux::Demuxer;
+    let entry = |id, kind, codec: &[u8]| {
+        ebml_elem(0xAE, &[ebml_uint(0xD7, id), ebml_uint(0x83, kind), ebml_elem(0x86, codec)].concat())
+    };
+    let tracks = ebml_elem(0x1654_AE6B, &[entry(1, 1, b"V_VP9"), entry(2, 17, b"S_TEXT/UTF8")].concat());
+    let blocks = [
+        ebml_uint(0xE7, 0),
+        ebml_elem(0xA0, &[ebml_elem(0xA1, &mkv_block(2, 0, b"first")), ebml_uint(0x9B, 500)].concat()),
+        ebml_elem(0xA3, &mkv_block(1, 800, b"video")).repeat(1000),
+        ebml_elem(0xA0, &[ebml_elem(0xA1, &mkv_block(2, 2000, b"last")), ebml_uint(0x9B, 500)].concat()),
+    ];
+    let cluster = ebml_elem(0x1F43_B675, &blocks.concat());
+    let bytes = [ebml_elem(0x1A45_DFA3, &[]), ebml_elem(0x1853_8067, &[tracks, cluster].concat())].concat();
+    let mut d = MatroskaDemuxer::open(Box::new(MemorySource::new(bytes, "gap.mkv"))).unwrap();
+    {
+        let mut scan = SubtitleScan::new(&mut d, |t| t.id == 2).unwrap();
+        assert!(!scan.advance(0).unwrap());
+        assert_eq!(scan.new_cues(2).count(), 0);
+        assert!(!scan.advance(32).unwrap());
+        assert_eq!(scan.new_cues(2).map(|c| c.text.as_str()).collect::<Vec<_>>(), ["first"]);
+        assert_eq!(scan.new_cues(1).count(), 0);
+        assert!(!scan.advance(32).unwrap());
+        assert_eq!(scan.new_cues(2).count(), 0);
+    }
+    // Dropping a scan neither drains nor rewinds its reader.
+    assert_eq!(d.next_packet().unwrap().unwrap().data, b"video");
+    let remaining = extract_track(&mut d, 2).unwrap().unwrap();
+    assert_eq!(remaining.track.cues()[0].text, "last");
+}
+
+#[test]
+fn a_failed_scan_cannot_publish_a_partial_track() {
+    let mut bytes = synthetic_mkv_with_subtitles();
+    bytes.truncate(bytes.len() - 1);
+    let mut d = MatroskaDemuxer::open(Box::new(MemorySource::new(bytes, "partial.mkv"))).unwrap();
+    let mut scan = SubtitleScan::new(&mut d, |t| t.id == 1).unwrap();
+    assert!(scan.advance(100).is_err());
+    assert_eq!(scan.new_cues(1).count(), 0);
+    assert!(scan.advance(1).is_err());
+    assert!(scan.finish().is_err());
+}
+
+#[test]
+fn incremental_scan_matches_full_extraction_and_finishes_only_once() {
+    let open = || {
+        let source = MemorySource::new(synthetic_mkv_with_subtitles(), "sub.mkv");
+        MatroskaDemuxer::open(Box::new(source)).unwrap()
+    };
+    let mut d = open();
+    let mut scan = SubtitleScan::new(&mut d, |_| true).unwrap();
+    let mut steps = 0;
+    let mut preview = Vec::new();
+    loop {
+        let done = scan.advance(1).unwrap();
+        for id in [1, 2, 3] {
+            preview.extend(scan.new_cues(id).map(|c| c.plain_text().into_owned()));
+        }
+        if done {
+            break;
+        }
+        steps += 1;
+        assert!(steps < 20);
+    }
+    assert_eq!(preview, ["Hello\nworld", "你好，世界\n第二行"]);
+    assert!(steps > 1);
+    assert!(scan.advance(1).unwrap());
+    let result = scan.finish().unwrap();
+    let expected = extract_tracks(&mut open()).unwrap();
+    assert_eq!(result.len(), expected.len());
+    for (actual, expected) in result.iter().zip(expected) {
+        assert_eq!(actual.info, expected.info);
+        assert_eq!(actual.track.cues(), expected.track.cues());
+    }
+}
+
+#[test]
+fn missing_matroska_durations_follow_display_order_on_each_track() {
+    let entry = |id| {
+        ebml_elem(0xAE, &[ebml_uint(0xD7, id), ebml_uint(0x83, 17), ebml_elem(0x86, b"S_TEXT/UTF8")].concat())
+    };
+    let tracks = ebml_elem(0x1654_AE6B, &[entry(1), entry(2)].concat());
+    let block = |id, ms, text: &[u8]| ebml_elem(0xA1, &mkv_block(id, ms, text));
+    let cluster = ebml_elem(0x1F43_B675, &[
+        ebml_uint(0xE7, 0),
+        ebml_elem(0xA0, &block(1, 100, b"first")),
+        ebml_elem(0xA3, &mkv_block(2, 200, b"other")),
+        ebml_elem(0xA0, &[block(1, 900, b"explicit"), ebml_uint(0x9B, 800)].concat()),
+        ebml_elem(0xA3, &mkv_block(1, 500, b"second")),
+        ebml_elem(0xA0, &block(2, 800, b"")),
+        ebml_elem(0xA0, &[block(1, 1100, b"zero"), ebml_uint(0x9B, 0)].concat()),
+        ebml_elem(0xA0, &block(1, 2000, b"no end")),
+    ].concat());
+    let bytes = [ebml_elem(0x1A45_DFA3, &[]), ebml_elem(0x1853_8067, &[tracks, cluster].concat())].concat();
+    let open = || MatroskaDemuxer::open(Box::new(MemorySource::new(bytes.clone(), "timing.mkv"))).unwrap();
+    let all = extract_tracks(&mut open()).unwrap();
+    let times = |track: &SubtitleTrack| {
+        track.cues().iter().map(|c| (c.start.as_millis(), c.end.as_millis())).collect::<Vec<_>>()
+    };
+    assert_eq!(times(&all[0].track), [(100, 500), (500, 900), (900, 1700)]);
+    assert_eq!(times(&all[1].track), [(200, 800)]);
+    let mut reader = open();
+    let mut scan = SubtitleScan::new(&mut reader, |_| true).unwrap();
+    assert!(scan.advance(100).unwrap());
+    assert_eq!(scan.new_cues(1).map(|c| c.text.as_str()).collect::<Vec<_>>(), ["explicit"]);
+    assert_eq!(scan.new_cues(2).count(), 0);
+    assert!(scan.advance(1).unwrap());
+    assert_eq!(scan.new_cues(1).count(), 0);
+    assert_eq!(scan.finish().unwrap()[0].track.cues(), all[0].track.cues());
+    for t in all {
+        let single = extract_track(&mut open(), t.info.id).unwrap().unwrap();
+        assert_eq!(single.track.cues(), t.track.cues());
+    }
+}
+
+#[test]
+fn extracting_one_matroska_track_skips_large_unrelated_blocks() {
+    use alhazen_core::source::MediaSource;
+    use std::io::{self, Read, Seek, SeekFrom};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counted(MemorySource, Arc<AtomicUsize>);
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.fetch_add(n, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+    impl Seek for Counted {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+    impl MediaSource for Counted {
+        fn byte_len(&self) -> Option<u64> {
+            self.0.byte_len()
+        }
+        fn is_local(&self) -> bool {
+            true
+        }
+        fn is_seekable(&self) -> bool {
+            true
+        }
+        fn is_live(&self) -> bool {
+            false
+        }
+        fn description(&self) -> String {
+            self.0.description()
+        }
+    }
+
+    // Both forms of video block exceed the read-ahead buffer. The subtitle has a two-byte ID.
+    let entry = |id, kind, codec: &[u8]| {
+        ebml_elem(0xAE, &[ebml_uint(0xD7, id), ebml_uint(0x83, kind), ebml_elem(0x86, codec)].concat())
+    };
+    let tracks = ebml_elem(0x1654_AE6B, &[
+        entry(1, 1, b"V_VP9"),
+        entry(130, 17, b"S_TEXT/UTF8"),
+        entry(3, 17, b"S_TEXT/UTF8"),
+    ].concat());
+    let video = mkv_block(1, 0, &vec![0; 512 * 1024]);
+    let text = ebml_elem(0xA1, b"\x40\x82\x00\x32\x00Hello");
+    let blocks = [
+        ebml_uint(0xE7, 1000),
+        ebml_elem(0xA3, &video),
+        ebml_elem(0xA0, &ebml_elem(0xA1, &video)),
+        ebml_elem(0xA0, &[text, ebml_uint(0x9B, 500)].concat()),
+        // Interleaved video frames smaller than the ordinary 64 KiB read-ahead window.
+        ebml_elem(0xA3, &mkv_block(1, 80, &vec![0; 24 * 1024])).repeat(32),
+        ebml_elem(0xA0, &[ebml_elem(0xA1, &mkv_block(3, 90, b"Second")), ebml_uint(0x9B, 500)].concat()),
+    ];
+    let cluster = ebml_elem(0x1F43_B675, &blocks.concat());
+    let bytes = [ebml_elem(0x1A45_DFA3, &[]), ebml_elem(0x1853_8067, &[tracks, cluster].concat())].concat();
+    let read = Arc::<AtomicUsize>::default();
+    let source = Counted(MemorySource::new(bytes.clone(), "large.mkv"), read.clone());
+    let mut demux = MatroskaDemuxer::open(Box::new(source)).unwrap();
+    let selected = extract_track(&mut demux, 130).unwrap().unwrap();
+    let cues = selected.track.cues();
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].plain_text(), "Hello");
+    assert_eq!(cues[0].start, Duration::from_millis(1050));
+    assert_eq!(cues[0].end, Duration::from_millis(1550));
+    let total = read.load(Ordering::Relaxed);
+    assert!(total < 256 * 1024, "read {total} bytes for one subtitle");
+
+    read.store(0, Ordering::Relaxed);
+    let source = Counted(MemorySource::new(bytes, "large.mkv"), read.clone());
+    let mut demux = MatroskaDemuxer::open(Box::new(source)).unwrap();
+    let all = extract_tracks(&mut demux).unwrap();
+    assert_eq!(all[0].track.cues(), cues);
+    assert_eq!(all[1].track.cues()[0].text, "Second");
+    let total = read.load(Ordering::Relaxed);
+    assert!(total < 256 * 1024, "read {total} bytes for all subtitles");
+}
+
+#[test]
+fn matching_tracks_share_a_scan_and_metadata_only_queries_preserve_the_cursor() {
+    let bytes = synthetic_mkv_with_subtitles();
+    let mut d = MatroskaDemuxer::open(Box::new(MemorySource::new(bytes, "languages.mkv"))).unwrap();
+    let none = extract_tracks_matching(&mut d, |t| t.id == 99).unwrap();
+    assert!(none.is_empty());
+    let bitmaps = extract_tracks_matching(&mut d, |t| !t.is_text()).unwrap();
+    assert_eq!(bitmaps.len(), 1);
+    assert_eq!(bitmaps[0].info.id, 3);
+    let mut visited = Vec::new();
+    let pair = extract_tracks_matching(&mut d, |t| {
+        visited.push(t.id);
+        matches!(t.language.as_deref(), Some("zh-Hans" | "en-US"))
+    }).unwrap();
+    assert_eq!(visited, [1, 2, 3]);
+    assert_eq!(pair.len(), 2);
+    assert_eq!(pair[0].track.cues()[0].plain_text(), "Hello\nworld");
+    assert_eq!(pair[1].track.cues()[0].plain_text(), "你好，世界\n第二行");
+}
+
+#[test]
+fn selecting_two_of_many_text_tracks_preserves_container_order() {
+    let mut entries = Vec::new();
+    let mut blocks = ebml_uint(0xE7, 1000);
+    for id in (1..=34u8).rev() {
+        let entry = [ebml_uint(0xD7, id.into()), ebml_uint(0x83, 17), ebml_elem(0x86, b"S_TEXT/UTF8")].concat();
+        entries.extend(ebml_elem(0xAE, &entry));
+        let block = mkv_block(id, 0, format!("track {id}").as_bytes());
+        blocks.extend(ebml_elem(0xA0, &[ebml_elem(0xA1, &block), ebml_uint(0x9B, 1000)].concat()));
+    }
+    let segment = [ebml_elem(0x1654_AE6B, &entries), ebml_elem(0x1F43_B675, &blocks)].concat();
+    let bytes = [ebml_elem(0x1A45_DFA3, &[]), ebml_elem(0x1853_8067, &segment)].concat();
+    let mut d = MatroskaDemuxer::open(Box::new(MemorySource::new(bytes, "many.mkv"))).unwrap();
+    let pair = extract_tracks_matching(&mut d, |t| matches!(t.id, 4 | 31)).unwrap();
+    let lines: Vec<_> = pair.iter().flat_map(|t| t.track.cues()).map(|c| c.text.as_str()).collect();
+    assert_eq!(lines, ["track 31", "track 4"]);
+}
+
+#[test]
+fn selecting_a_duplicate_matroska_id_never_mixes_tracks() {
+    let mut bytes = synthetic_mkv_with_subtitles();
+    let id = bytes.windows(3).position(|b| b == [0xd7, 0x81, 2]).unwrap();
+    bytes[id + 2] = 1;
+    let mut d = MatroskaDemuxer::open(Box::new(MemorySource::new(bytes, "duplicate.mkv"))).unwrap();
+    assert!(extract_track(&mut d, 1).is_err());
+    assert!(extract_tracks_matching(&mut d, |t| t.forced).is_err());
+    assert!(extract_tracks(&mut d).is_err());
 }
 
 #[test]
@@ -341,6 +626,14 @@ fn mp4_extraction_skips_unrelated_payloads() {
     bytes[offset..offset + 4].copy_from_slice(&1_000_000u32.to_be_bytes());
     let open = || Mp4Demuxer::open(Box::new(MemorySource::new(bytes.clone(), "text.mp4"))).unwrap();
     assert!(extract_track(&mut open(), 42).is_err());
+    let mut reader = open();
+    let mut scan = SubtitleScan::new(&mut reader, |t| t.id == 7).unwrap();
+    assert!(!scan.advance(1).unwrap());
+    let mut lines: Vec<String> = scan.new_cues(7).map(|c| c.text.clone()).collect();
+    assert!(scan.advance(10).unwrap());
+    lines.extend(scan.new_cues(7).map(|c| c.text.clone()));
+    assert_eq!(lines, ["Second"]);
+    assert_eq!(scan.finish().unwrap()[0].track.cues().len(), 1);
     let second = extract_track(&mut open(), 7).unwrap().unwrap();
     assert_eq!(second.track.cues()[0].text, "Second");
 }
