@@ -14,6 +14,7 @@ use super::abr::Abr;
 use super::http::Fetcher;
 use super::playlist::{self, Playlist, Rendition, VariantStream};
 use super::segment::SegmentDemuxer;
+use super::subtitles::SubtitleRendition;
 use super::timeline::{Role, Timeline};
 use super::track::{SegmentData, Start, Track, TrackConfig, TrackEvent};
 use crate::backend::Registry;
@@ -55,6 +56,7 @@ pub struct AudioRendition {
 pub struct HlsControl {
     variants: Vec<VariantInfo>,
     renditions: Vec<AudioRendition>,
+    subtitles: Vec<SubtitleRendition>,
     current: AtomicUsize,
     requested: Mutex<Option<Variant>>,
     requested_audio: Mutex<Option<usize>>,
@@ -81,6 +83,11 @@ impl HlsControl {
     /// The audio renditions of the variant being played (empty when its audio is muxed in).
     pub fn audio_renditions(&self) -> Vec<AudioRendition> {
         self.renditions.clone()
+    }
+
+    /// The WebVTT subtitle renditions offered by the variant being played.
+    pub fn subtitle_renditions(&self) -> Vec<SubtitleRendition> {
+        self.subtitles.clone()
     }
 
     /// Switches to another of `audio_renditions()`.
@@ -224,7 +231,7 @@ impl HlsDemuxer {
         let fetch = Fetcher::new(Arc::new(AtomicBool::new(false)));
         let first = fetch.get(url, None)?;
         let text = String::from_utf8_lossy(&first.data);
-        let (variants, renditions) = match playlist::parse(&text, &first.url)? {
+        let (variants, renditions, subtitle_renditions) = match playlist::parse(&text, &first.url)? {
             Playlist::Media(_) => {
                 let only = VariantStream {
                     uri: first.url.clone(),
@@ -234,10 +241,11 @@ impl HlsDemuxer {
                     resolution: None,
                     frame_rate: None,
                     audio_group: None,
+                    subtitle_group: None,
                 };
-                (vec![only], Vec::new())
+                (vec![only], Vec::new(), Vec::new())
             }
-            Playlist::Master(m) => (m.variants, m.audio),
+            Playlist::Master(m) => (m.variants, m.audio, m.subtitles),
         };
         let mut blacklist: Vec<bool> = variants.iter().map(|v| !decodable(registry, &v.codecs)).collect();
         if cfg!(target_os = "android") {
@@ -271,6 +279,14 @@ impl HlsDemuxer {
             Some(g) => renditions.iter().filter(|r| r.group == g).collect(),
             None => Vec::new(),
         };
+        let subtitles: Vec<SubtitleRendition> = match variants[chosen].subtitle_group.as_deref() {
+            Some(g) => subtitle_renditions
+                .iter()
+                .filter(|r| r.group == g)
+                .filter_map(SubtitleRendition::from_rendition)
+                .collect(),
+            None => Vec::new(),
+        };
         let rendition = group.iter().position(|r| r.default).or((!group.is_empty()).then_some(0));
         let audio = match rendition.and_then(|i| group[i].uri.clone()) {
             Some(uri) => {
@@ -288,6 +304,7 @@ impl HlsDemuxer {
                 .map(|v| VariantInfo { bandwidth: v.bandwidth, resolution: v.resolution, codecs: v.codecs.clone(), frame_rate: v.frame_rate })
                 .collect(),
             renditions: group.iter().map(|r| AudioRendition { name: r.name.clone(), language: r.language.clone() }).collect(),
+            subtitles,
             current: AtomicUsize::new(chosen),
             requested: Mutex::new(None),
             requested_audio: Mutex::new(None),
@@ -623,6 +640,7 @@ mod tests {
             resolution: Some((w, h)),
             frame_rate: None,
             audio_group: None,
+            subtitle_group: None,
         };
         let all = [variant("avc1.64002A", 1920, 1080), variant("vp09.00.51.08", 3840, 2160), variant("hvc1.1.6.L150", 3840, 2160)];
         let hevc_only = |s: &StreamInfo| s.codec == Codec::Hevc && s.width == 3840;
@@ -639,6 +657,7 @@ mod tests {
         HlsControl {
             variants: Vec::new(),
             renditions: Vec::new(),
+            subtitles: Vec::new(),
             current: AtomicUsize::new(current),
             requested: Mutex::new(None),
             requested_audio: Mutex::new(None),

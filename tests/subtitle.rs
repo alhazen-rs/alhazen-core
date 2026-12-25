@@ -6,8 +6,9 @@ use std::time::Duration;
 use alhazen_core::demux::{Codec, MatroskaDemuxer};
 use alhazen_core::source::MemorySource;
 use alhazen_core::subtitle::{
-    EmbeddedSubtitleTrack, SrtError, SubtitleCue, SubtitleError, SubtitleFormat, SubtitleTrack,
-    SubtitleTrackInfo, extract_track, extract_tracks,
+    EmbeddedSubtitleTrack, HlsVttAssembler, SrtError, SubtitleCue, SubtitleError, SubtitleFormat,
+    SubtitleTrack, SubtitleTrackInfo, VttSegment, VttTimestampMap, extract_track, extract_tracks,
+    parse_vtt_segment_bytes,
 };
 
 #[test]
@@ -19,6 +20,9 @@ fn subtitle_types_are_send_and_sync() {
     assert_send_sync::<SubtitleFormat>();
     assert_send_sync::<SubtitleTrackInfo>();
     assert_send_sync::<EmbeddedSubtitleTrack>();
+    assert_send_sync::<VttTimestampMap>();
+    assert_send_sync::<VttSegment>();
+    assert_send_sync::<HlsVttAssembler>();
 }
 
 #[test]
@@ -278,4 +282,27 @@ fn extracts_embedded_matroska_subtitle_tracks_end_to_end() {
     assert_eq!(single.info.id, 2);
     assert_eq!(single.track.cues().len(), 1);
     assert!(extract_track(&mut demuxer2, 99).unwrap().is_none());
+}
+
+#[test]
+fn hls_vtt_assembler_public_api_handles_utf8_bom_and_dedup() {
+    let seg0 = parse_vtt_segment_bytes(
+        b"\xEF\xBB\xBFWEBVTT\r\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\r\n\r\n\
+          00:04.000 --> 00:07.000\r\n<v Speaker>Cross &amp; boundary</v>\r\n",
+    );
+    let seg1 = parse_vtt_segment_bytes(
+        b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n\
+          00:04.000 --> 00:07.000\n<v Speaker>Cross &amp; boundary</v>\n\n\
+          00:08.000 --> 00:10.000\nNext\n",
+    );
+    let mut assembler = HlsVttAssembler::new();
+    assembler.push_segment(0, Duration::ZERO, seg0);
+    assembler.push_segment(0, Duration::from_secs(6), seg1);
+    assert_eq!(assembler.track().cues().len(), 2);
+
+    let track = assembler.finish();
+    let cue = track.active_at(Duration::from_secs(5)).next().unwrap();
+    assert_eq!(cue.plain_text(), "Cross & boundary");
+    let cue2 = track.active_at(Duration::from_secs(9)).next().unwrap();
+    assert_eq!(cue2.text, "Next");
 }

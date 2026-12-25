@@ -18,6 +18,18 @@ mod srt;
 mod vtt;
 
 pub use packet::{EmbeddedSubtitleTrack, SubtitleTrackInfo, decode_packet, extract_track, extract_tracks};
+pub use vtt::{HlsVttAssembler, VttSegment, VttTimestampMap};
+
+/// Parses one WebVTT file or HLS WebVTT segment, returning its `X-TIMESTAMP-MAP` header (if
+/// present), cues, and skipped diagnostics.
+pub fn parse_vtt_segment(input: &str) -> VttSegment {
+    vtt::parse_segment(input)
+}
+
+/// [`parse_vtt_segment`] on a segment's raw bytes in whatever encoding it was saved in.
+pub fn parse_vtt_segment_bytes(bytes: &[u8]) -> VttSegment {
+    vtt::parse_segment(&decode_text(bytes))
+}
 
 use std::borrow::Cow;
 use std::fmt;
@@ -235,6 +247,24 @@ impl SubtitleTrack {
             latest = latest.max(self.cues[i].end);
             self.latest_end[i] = latest;
         }
+    }
+
+    /// Like [`Self::push_cue`], but ignores an exact `(start, end, text)` duplicate already in
+    /// the track (used when merging overlapping HLS WebVTT segments).
+    pub fn push_cue_dedup(&mut self, cue: SubtitleCue) {
+        if cue.end <= cue.start {
+            return;
+        }
+        let lo = self.cues.partition_point(|c| c.start < cue.start);
+        for existing in &self.cues[lo..] {
+            if existing.start != cue.start {
+                break;
+            }
+            if existing.end == cue.end && existing.text == cue.text {
+                return;
+            }
+        }
+        self.push_cue(cue);
     }
 
     /// Removes all cues and skipped diagnostics from the track.

@@ -210,7 +210,9 @@ For container-embedded subtitle tracks (Matroska `S_TEXT/UTF8`, `S_TEXT/WEBVTT`,
 and MP4 `tx3g`, `wvtt`), `subtitle::extract_tracks` / `extract_track` extract cues directly
 through any `Demuxer` without `ffmpeg`, while also reporting bitmap tracks (`info.is_text() ==
 false`). Single packets can also be decoded incrementally with `subtitle::decode_packet` and
-`SubtitleTrack::push_cue`. HLS WebVTT renditions are not yet supported.
+`SubtitleTrack::push_cue`. For HLS streams, `Player::subtitle_renditions()` lists available
+WebVTT renditions (`EXT-X-MEDIA:TYPE=SUBTITLES`) and `hls::fetch_subtitle_track(&r.uri)` loads
+them on demand (with `X-TIMESTAMP-MAP` alignment, discontinuities, and AES-128 decryption).
 
 ## Supported formats
 
@@ -263,7 +265,12 @@ Containers are recognised by their content, not their extension. Raw video strea
   error naming it and is skipped on live streams; dropping the player never waits on a stalled
   download.
 
-Not yet: subtitles (WebVTT renditions), low-latency HLS, DASH.
+- **Subtitles:** WebVTT renditions (`EXT-X-MEDIA:TYPE=SUBTITLES`, `SUBTITLES="group"`) are listed
+  by `Player::subtitle_renditions()` and loaded on demand via `hls::fetch_subtitle_track(&r.uri)`
+  (supporting `X-TIMESTAMP-MAP`, discontinuities, byte ranges, AES-128, and cross-segment cue
+  deduplication).
+
+Not yet: low-latency HLS, DASH.
 
 ### Tags and cover art
 

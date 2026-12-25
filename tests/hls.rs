@@ -466,3 +466,54 @@ fn a_muxed_default_rendition_plays_the_variants_own_audio() {
     assert!(an > 250 && a1 > Duration::from_millis(5800), "the muxed audio plays: {an} frames to {a1:?}");
     assert_eq!(audio.hits("multi/audio/index.m3u8"), 0, "the commentary is not fetched");
 }
+
+#[test]
+fn subtitle_renditions_are_listed_and_fetched_on_demand() {
+    let server = Server::dir(root());
+    server.set_body(
+        "master_subs.m3u8",
+        "#EXTM3U\n\
+         #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"subs/en.m3u8\"\n\
+         #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Chinese\",LANGUAGE=\"zh\",FORCED=YES,URI=\"subs/zh.m3u8\"\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=300000,SUBTITLES=\"subs\"\n\
+         ts/index.m3u8\n",
+    );
+    server.set_body(
+        "subs/en.m3u8",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-PLAYLIST-TYPE:VOD\n\
+         #EXTINF:6.000,\nseg0.vtt\n\
+         #EXTINF:6.000,\nseg1.vtt\n\
+         #EXT-X-DISCONTINUITY\n\
+         #EXTINF:4.000,\nseg2.vtt\n\
+         #EXT-X-ENDLIST\n",
+    );
+    server.set_body(
+        "subs/seg0.vtt",
+        "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n\
+         00:01.000 --> 00:03.000\nHello HLS\n\n\
+         00:05.000 --> 00:08.000\nSpanning\n",
+    );
+    server.set_body(
+        "subs/seg1.vtt",
+        "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n\
+         00:05.000 --> 00:08.000\nSpanning\n",
+    );
+    server.set_body(
+        "subs/seg2.vtt",
+        "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n\
+         00:01.000 --> 00:03.000\nAfter break\n",
+    );
+
+    let d = demux(&server.url("master_subs.m3u8"));
+    let subs = d.control().subtitle_renditions();
+    assert_eq!(subs.len(), 2);
+    assert_eq!((subs[0].name.as_str(), subs[0].language.as_deref(), subs[0].default, subs[0].forced), ("English", Some("en"), true, false));
+    assert_eq!((subs[1].name.as_str(), subs[1].language.as_deref(), subs[1].default, subs[1].forced), ("Chinese", Some("zh"), false, true));
+    assert_eq!(server.hits("subs/en.m3u8"), 0, "subtitles are not downloaded until requested");
+
+    let track = alhazen_core::hls::fetch_subtitle_track(&subs[0].uri).unwrap();
+    assert_eq!(track.cues().len(), 3);
+    assert_eq!(track.active_at(Duration::from_secs(2)).next().unwrap().text, "Hello HLS");
+    assert_eq!(track.active_at(Duration::from_secs(6)).next().unwrap().text, "Spanning");
+    assert_eq!(track.active_at(Duration::from_secs(14)).next().unwrap().text, "After break");
+}

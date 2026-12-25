@@ -1,11 +1,119 @@
-//! WebVTT (`.vtt`, W3C WebVTT) parser.
+//! WebVTT (`.vtt`, W3C WebVTT) parser and RFC 8216 §3.5 HLS segment alignment.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use super::{
     SubtitleCue, SubtitleError, SubtitleFormat, SubtitleTrack, normalize_line_endings,
     parse_fraction_millis,
 };
+
+/// HLS WebVTT timestamp mapping (`X-TIMESTAMP-MAP`, RFC 8216 §3.5), linking a WebVTT local
+/// cue time to a 90 kHz MPEG-TS presentation clock value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VttTimestampMap {
+    /// Cue time in the WebVTT segment (`LOCAL:...`).
+    pub local: Duration,
+    /// Corresponding MPEG-TS 90 kHz clock value (`MPEGTS:...`).
+    pub mpegts: u64,
+}
+
+impl VttTimestampMap {
+    /// Converts `mpegts` from 90 kHz ticks to a `Duration` without floating-point loss.
+    pub fn mpegts_duration(&self) -> Duration {
+        let nanos = (self.mpegts as u128 * 1_000_000_000) / 90_000;
+        Duration::from_nanos(nanos.min(u64::MAX as u128) as u64)
+    }
+
+    fn mpegts_nanos(&self) -> i128 {
+        ((self.mpegts as u128 * 1_000_000_000) / 90_000) as i128
+    }
+}
+
+/// One parsed WebVTT file or HLS WebVTT segment, including any `X-TIMESTAMP-MAP` header.
+#[derive(Debug)]
+pub struct VttSegment {
+    pub timestamp_map: Option<VttTimestampMap>,
+    pub cues: Vec<SubtitleCue>,
+    pub skipped: Vec<SubtitleError>,
+}
+
+/// Assembles multiple HLS WebVTT segments into one synchronized [`SubtitleTrack`], aligning
+/// `X-TIMESTAMP-MAP` clocks across discontinuities and deduplicating cues repeated across
+/// segment boundaries (RFC 8216 §3.5).
+#[derive(Debug)]
+pub struct HlsVttAssembler {
+    track: SubtitleTrack,
+    mpegts_offsets: HashMap<u64, i128>,
+    external_mpegts_offset: Option<i128>,
+}
+
+impl HlsVttAssembler {
+    /// Creates an empty assembler that anchors each discontinuity sequence to its first segment's
+    /// playlist start time.
+    pub fn new() -> Self {
+        Self {
+            track: SubtitleTrack::empty(Some(SubtitleFormat::WebVtt)),
+            mpegts_offsets: HashMap::new(),
+            external_mpegts_offset: None,
+        }
+    }
+
+    /// Creates an assembler anchored to an external MPEG-TS timeline offset (in nanoseconds,
+    /// `timeline_ns = mpegts_ns + offset_ns`) for discontinuity sequence 0.
+    pub fn with_mpegts_offset(offset_nanos: i128) -> Self {
+        Self {
+            track: SubtitleTrack::empty(Some(SubtitleFormat::WebVtt)),
+            mpegts_offsets: HashMap::new(),
+            external_mpegts_offset: Some(offset_nanos),
+        }
+    }
+
+    /// Merges one WebVTT segment at `segment_start` in `discontinuity_seq`.
+    pub fn push_segment(&mut self, discontinuity_seq: u64, segment_start: Duration, segment: VttSegment) {
+        let shift_ns = if let Some(map) = segment.timestamp_map {
+            let cue_to_mpegts = map.mpegts_nanos() - map.local.as_nanos() as i128;
+            let origin_offset = *self.mpegts_offsets.entry(discontinuity_seq).or_insert_with(|| {
+                if discontinuity_seq == 0
+                    && let Some(ext) = self.external_mpegts_offset
+                {
+                    return ext;
+                }
+                segment_start.as_nanos() as i128 - cue_to_mpegts
+            });
+            cue_to_mpegts + origin_offset
+        } else {
+            0
+        };
+
+        for mut cue in segment.cues {
+            if shift_ns != 0 {
+                let start = (cue.start.as_nanos() as i128 + shift_ns).clamp(0, u64::MAX as i128) as u64;
+                let end = (cue.end.as_nanos() as i128 + shift_ns).clamp(0, u64::MAX as i128) as u64;
+                cue.start = Duration::from_nanos(start);
+                cue.end = Duration::from_nanos(end);
+            }
+            self.track.push_cue_dedup(cue);
+        }
+        self.track.skipped.extend(segment.skipped);
+    }
+
+    /// Current assembled track view.
+    pub fn track(&self) -> &SubtitleTrack {
+        &self.track
+    }
+
+    /// Consumes the assembler and returns the assembled [`SubtitleTrack`].
+    pub fn finish(self) -> SubtitleTrack {
+        self.track
+    }
+}
+
+impl Default for HlsVttAssembler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Returns true if `line` (without BOM or trailing `\r`/`\n`) is a valid W3C WebVTT signature:
 /// `"WEBVTT"` followed by EOF, ASCII space, or ASCII tab.
@@ -14,23 +122,33 @@ pub(super) fn has_signature(line: &str) -> bool {
 }
 
 pub(super) fn parse(input: &str) -> SubtitleTrack {
+    let seg = parse_segment(input);
+    SubtitleTrack::from_parts(Some(SubtitleFormat::WebVtt), seg.cues, seg.skipped)
+}
+
+pub(super) fn parse_segment(input: &str) -> VttSegment {
     let normalized = normalize_line_endings(input.strip_prefix('\u{feff}').unwrap_or(input));
     let mut lines = normalized.lines().enumerate().peekable();
 
     match lines.next() {
         Some((_, first)) if has_signature(first) => {}
         _ => {
-            return SubtitleTrack::from_parts(
-                Some(SubtitleFormat::WebVtt),
-                Vec::new(),
-                vec![SubtitleError::new(Some(SubtitleFormat::WebVtt), 1, "missing WEBVTT header")],
-            );
+            return VttSegment {
+                timestamp_map: None,
+                cues: Vec::new(),
+                skipped: vec![SubtitleError::new(
+                    Some(SubtitleFormat::WebVtt),
+                    1,
+                    "missing WEBVTT header",
+                )],
+            };
         }
     }
 
     // Header block: optional metadata lines (e.g. `Kind:`, `Language:`, `X-TIMESTAMP-MAP=...`)
     // up to the first blank line. Per W3C WebVTT §6.1, a line containing `-->` ends the header
     // early and is parsed as a cue timing line.
+    let mut timestamp_map = None;
     while let Some(&(_, line)) = lines.peek() {
         if line.trim().is_empty() {
             lines.next();
@@ -38,6 +156,9 @@ pub(super) fn parse(input: &str) -> SubtitleTrack {
         }
         if line.contains("-->") {
             break;
+        }
+        if let Some(map) = parse_timestamp_map(line) {
+            timestamp_map = Some(map);
         }
         lines.next();
     }
@@ -98,7 +219,24 @@ pub(super) fn parse(input: &str) -> SubtitleTrack {
         }
     }
 
-    SubtitleTrack::from_parts(Some(SubtitleFormat::WebVtt), cues, skipped)
+    VttSegment { timestamp_map, cues, skipped }
+}
+
+/// Parses an RFC 8216 §3.5 `X-TIMESTAMP-MAP` header line, e.g.
+/// `X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000` (in either order).
+fn parse_timestamp_map(line: &str) -> Option<VttTimestampMap> {
+    let rest = line.trim().strip_prefix("X-TIMESTAMP-MAP=")?;
+    let mut local = None;
+    let mut mpegts = None;
+    for part in rest.split(',') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("LOCAL:") {
+            local = parse_timestamp(v.trim());
+        } else if let Some(v) = part.strip_prefix("MPEGTS:") {
+            mpegts = v.trim().parse::<u64>().ok();
+        }
+    }
+    Some(VttTimestampMap { local: local?, mpegts: mpegts? })
 }
 
 fn is_ignored_block(line: &str) -> bool {
@@ -314,5 +452,84 @@ mod tests {
         assert_eq!(at(&track, 3000), ["A", "B"]);
         assert_eq!(at(&track, 5000), ["A"]);
         assert!(at(&track, 8000).is_empty());
+    }
+
+    #[test]
+    fn parses_x_timestamp_map_in_either_attribute_order() {
+        let a = parse_segment("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n00:01.000 --> 00:02.000\nhi\n");
+        assert_eq!(a.timestamp_map, Some(VttTimestampMap { local: Duration::ZERO, mpegts: 900_000 }));
+        assert_eq!(a.timestamp_map.unwrap().mpegts_duration(), Duration::from_secs(10));
+
+        let b = parse_segment("WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:05.500, MPEGTS:1350000\n\n00:06.000 --> 00:07.000\nhi\n");
+        assert_eq!(
+            b.timestamp_map,
+            Some(VttTimestampMap { local: Duration::from_millis(5500), mpegts: 1_350_000 })
+        );
+        assert_eq!(b.timestamp_map.unwrap().mpegts_duration(), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn hls_assembler_aligns_continuous_relative_discontinuity_and_dedups() {
+        // Segment 0 [0..6s): MPEGTS 900_000 (10s) == LOCAL 0s; cue spanning boundary [5..8s).
+        let s0 = parse_segment(
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n\
+             00:01.000 --> 00:03.000\nFirst\n\n\
+             00:05.000 --> 00:08.000\nSpanning\n",
+        );
+        // Segment 1 [6..12s): continuous local timestamps, repeats the spanning cue.
+        let s1 = parse_segment(
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n\
+             00:05.000 --> 00:08.000\nSpanning\n\n\
+             00:09.000 --> 00:11.000\nSecond\n",
+        );
+        // Segment 2 [12..18s): segment-relative local timestamps (MPEGTS = 22s = 1_980_000).
+        let s2 = parse_segment(
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:1980000,LOCAL:00:00:00.000\n\n\
+             00:01.000 --> 00:03.000\nRelative\n",
+        );
+        // Segment 3 [18..24s) after EXT-X-DISCONTINUITY (disc=1): MPEGTS resets to 0.
+        let s3 = parse_segment(
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n\
+             00:01.000 --> 00:02.500\nAfter disc\n",
+        );
+
+        let mut asm = HlsVttAssembler::new();
+        asm.push_segment(0, Duration::from_secs(0), s0);
+        asm.push_segment(0, Duration::from_secs(6), s1);
+        asm.push_segment(0, Duration::from_secs(12), s2);
+        asm.push_segment(1, Duration::from_secs(18), s3);
+
+        let track = asm.finish();
+        assert!(track.skipped().is_empty());
+        assert_eq!(track.cues().len(), 5, "spanning cue is deduplicated");
+        assert_eq!(at(&track, 2000), ["First"]);
+        assert_eq!(at(&track, 6500), ["Spanning"]);
+        assert_eq!(at(&track, 10_000), ["Second"]);
+        assert_eq!(at(&track, 14_000), ["Relative"]);
+        assert_eq!(at(&track, 19_500), ["After disc"]);
+        assert_eq!(track.cues()[4].start, Duration::from_secs(19));
+        assert_eq!(track.cues()[4].end, Duration::from_millis(20_500));
+    }
+
+    #[test]
+    fn hls_assembler_honors_external_mpegts_offset_and_cmaf_no_map() {
+        // Video timeline started at MPEGTS 900_000 (10s) => offset = -10s.
+        let s0 = parse_segment(
+            "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:1080000,LOCAL:00:00:00.000\n\n\
+             00:01.000 --> 00:02.000\nShifted\n",
+        );
+        let mut asm = HlsVttAssembler::with_mpegts_offset(-10_000_000_000);
+        asm.push_segment(0, Duration::ZERO, s0);
+        let track = asm.finish();
+        // MPEGTS 12s + local 1s - 10s = 3s..4s.
+        assert_eq!(track.cues()[0].start, Duration::from_secs(3));
+        assert_eq!(track.cues()[0].end, Duration::from_secs(4));
+
+        // Segments without X-TIMESTAMP-MAP keep presentation timeline directly.
+        let cmaf = parse_segment("WEBVTT\n\n00:10.000 --> 00:12.000\nCMAF\n");
+        let mut asm2 = HlsVttAssembler::new();
+        asm2.push_segment(0, Duration::from_secs(10), cmaf);
+        let track2 = asm2.finish();
+        assert_eq!(at(&track2, 11_000), ["CMAF"]);
     }
 }
