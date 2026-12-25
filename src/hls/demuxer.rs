@@ -12,9 +12,9 @@ use url::Url;
 
 use super::abr::Abr;
 use super::http::Fetcher;
-use super::playlist::{self, Playlist, Rendition, VariantStream};
+use super::playlist::{self, Playlist, Rendition, SubtitleGroups, SubtitleRendition, VariantStream};
 use super::segment::SegmentDemuxer;
-use super::subtitles::{SubtitlePlaylist, SubtitleRendition};
+use super::subtitles::SubtitlePlaylist;
 use super::timeline::{Role, Timeline};
 use super::track::{SegmentData, Start, Track, TrackConfig, TrackEvent};
 use crate::backend::Registry;
@@ -56,8 +56,7 @@ pub struct AudioRendition {
 pub struct HlsControl {
     variants: Vec<VariantInfo>,
     renditions: Vec<AudioRendition>,
-    subtitle_groups: Vec<Option<String>>,
-    subtitles: Vec<Rendition>,
+    subtitles: SubtitleGroups,
     /// Main playlist offsets already observed, keyed by discontinuity sequence.
     subtitle_offsets: Mutex<HashMap<u64, i128>>,
     current: AtomicUsize,
@@ -90,10 +89,7 @@ impl HlsControl {
 
     /// The WebVTT subtitle renditions offered by the variant being played.
     pub fn subtitle_renditions(&self) -> Vec<SubtitleRendition> {
-        let Some(Some(group)) = self.subtitle_groups.get(self.current_variant()) else {
-            return Vec::new();
-        };
-        self.subtitles.iter().filter(|r| r.group == *group).filter_map(SubtitleRendition::from_rendition).collect()
+        self.subtitles.for_variant(self.current_variant()).to_vec()
     }
 
     /// Blocking, one-shot download using the main timeline known at the time of the call.
@@ -252,7 +248,8 @@ impl HlsDemuxer {
         let fetch = Fetcher::new(Arc::new(AtomicBool::new(false)));
         let first = fetch.get(url, None)?;
         let text = String::from_utf8_lossy(&first.data);
-        let (variants, renditions, subtitle_renditions) = match playlist::parse(&text, &first.url)? {
+        let (playlist, subtitles) = playlist::parse_with_subtitles(&text, &first.url)?;
+        let (variants, renditions) = match playlist {
             Playlist::Media(_) => {
                 let only = VariantStream {
                     uri: first.url.clone(),
@@ -262,11 +259,10 @@ impl HlsDemuxer {
                     resolution: None,
                     frame_rate: None,
                     audio_group: None,
-                    subtitle_group: None,
                 };
-                (vec![only], Vec::new(), Vec::new())
+                (vec![only], Vec::new())
             }
-            Playlist::Master(m) => (m.variants, m.audio, m.subtitles),
+            Playlist::Master(m) => (m.variants, m.audio),
         };
         let mut blacklist: Vec<bool> = variants.iter().map(|v| !decodable(registry, &v.codecs)).collect();
         if cfg!(target_os = "android") {
@@ -317,8 +313,7 @@ impl HlsDemuxer {
                 .map(|v| VariantInfo { bandwidth: v.bandwidth, resolution: v.resolution, codecs: v.codecs.clone(), frame_rate: v.frame_rate })
                 .collect(),
             renditions: group.iter().map(|r| AudioRendition { name: r.name.clone(), language: r.language.clone() }).collect(),
-            subtitle_groups: variants.iter().map(|v| v.subtitle_group.clone()).collect(),
-            subtitles: subtitle_renditions,
+            subtitles,
             subtitle_offsets: Mutex::new(HashMap::new()),
             current: AtomicUsize::new(chosen),
             requested: Mutex::new(None),
@@ -458,7 +453,7 @@ impl HlsDemuxer {
                 let wanted = match raw.kind {
                     StreamKind::Video => lane.role == Role::Main,
                     StreamKind::Audio => lane.use_audio,
-                    StreamKind::Subtitle | StreamKind::Other => false,
+                    StreamKind::Other => false,
                 };
                 if !wanted {
                     continue;
@@ -578,7 +573,7 @@ impl Demuxer for HlsDemuxer {
             }
             self.update = Some(info);
         }
-        Ok(Some(Packet { stream: out.id, pts: out.pts, duration: None, keyframe: out.keyframe, data: out.data, generation: 0 }))
+        Ok(Some(Packet { stream: out.id, pts: out.pts, keyframe: out.keyframe, data: out.data, generation: 0 }))
     }
 
     fn seek(&mut self, target: Duration) -> Result<Duration> {
@@ -643,7 +638,7 @@ fn decodable(registry: &Registry, codecs: &[String]) -> bool {
         let codec = Codec::from_mp4_codec_string(c);
         let kind = match codec {
             Codec::Av1 | Codec::Vp8 | Codec::Vp9 | Codec::H264 | Codec::Hevc | Codec::ProRes => StreamKind::Video,
-            Codec::SubRip | Codec::WebVtt | Codec::Ass | Codec::Tx3g | Codec::Other(_) => return true,
+            Codec::Other(_) => return true,
             _ => StreamKind::Audio,
         };
         registry.can_decode(&StreamInfo::new(0, kind, codec))
@@ -664,7 +659,6 @@ mod tests {
             resolution: Some((w, h)),
             frame_rate: None,
             audio_group: None,
-            subtitle_group: None,
         };
         let all = [variant("avc1.64002A", 1920, 1080), variant("vp09.00.51.08", 3840, 2160), variant("hvc1.1.6.L150", 3840, 2160)];
         let hevc_only = |s: &StreamInfo| s.codec == Codec::Hevc && s.width == 3840;
@@ -681,8 +675,7 @@ mod tests {
         HlsControl {
             variants: Vec::new(),
             renditions: Vec::new(),
-            subtitle_groups: Vec::new(),
-            subtitles: Vec::new(),
+            subtitles: SubtitleGroups::default(),
             subtitle_offsets: Mutex::new(HashMap::new()),
             current: AtomicUsize::new(current),
             requested: Mutex::new(None),
@@ -712,14 +705,14 @@ mod tests {
     #[test]
     fn subtitle_groups_follow_the_active_variant() {
         let mut c = control(0);
-        c.subtitle_groups = vec![Some("a".into()), Some("b".into()), None];
         let text = "#EXTM3U\n\
             #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"a\",NAME=\"One\",URI=\"one.m3u8\"\n\
             #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"b\",NAME=\"Two\",URI=\"two.m3u8\"\n\
-            #EXT-X-STREAM-INF:BANDWIDTH=100,SUBTITLES=\"a\"\nmain.m3u8\n";
+            #EXT-X-STREAM-INF:BANDWIDTH=100,SUBTITLES=\"a\"\nmain.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=200,SUBTITLES=\"b\"\nother.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=300\nlast.m3u8\n";
         let base = Url::parse("https://example.invalid/master.m3u8").unwrap();
-        let Playlist::Master(master) = playlist::parse(text, &base).unwrap() else { panic!() };
-        c.subtitles = master.subtitles;
+        c.subtitles = playlist::parse_with_subtitles(text, &base).unwrap().1;
         assert_eq!(c.subtitle_renditions()[0].name, "One");
         c.variant_changed(1);
         assert_eq!(c.subtitle_renditions()[0].name, "Two");

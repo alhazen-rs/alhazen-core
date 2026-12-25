@@ -82,7 +82,7 @@ impl Demuxer for AdtsDemuxer {
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         let Some((n, h, frame)) = self.frames.next()? else { return Ok(None) };
-        Ok(Some(Packet { stream: 0, pts: self.time(n), duration: None, keyframe: true, data: frame[h.header_len..].to_vec(), generation: 0 }))
+        Ok(Some(Packet { stream: 0, pts: self.time(n), keyframe: true, data: frame[h.header_len..].to_vec(), generation: 0 }))
     }
 
     fn seek(&mut self, target: Duration) -> Result<Duration> {

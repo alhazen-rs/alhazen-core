@@ -98,7 +98,7 @@ mod tests {
         let mut s = StreamInfo::new(1, crate::demux::StreamKind::Audio, Codec::Pcm(PcmFormat::int(16, false, true)));
         (s.sample_rate, s.channels) = (48_000, 2);
         let mut d = PcmAudioDecoder::new(&s).unwrap();
-        let p = Packet { stream: 1, pts: std::time::Duration::ZERO, duration: None, keyframe: true, data: vec![0; 4 * 3 + 2], generation: 0 };
+        let p = Packet { stream: 1, pts: std::time::Duration::ZERO, keyframe: true, data: vec![0; 4 * 3 + 2], generation: 0 };
         d.send_packet(&p).unwrap();
         assert_eq!(d.receive_samples().unwrap().unwrap().samples.len(), 6);
     }

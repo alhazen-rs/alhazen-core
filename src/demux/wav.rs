@@ -167,7 +167,7 @@ impl Demuxer for WavDemuxer {
         let data = bytes[..whole as usize].to_vec();
         let pts = self.time((self.pos - self.data_start) / self.block_align);
         self.pos += whole;
-        Ok(Some(Packet { stream: 0, pts, duration: None, keyframe: true, data, generation: 0 }))
+        Ok(Some(Packet { stream: 0, pts, keyframe: true, data, generation: 0 }))
     }
 
     fn seek(&mut self, target: Duration) -> Result<Duration> {

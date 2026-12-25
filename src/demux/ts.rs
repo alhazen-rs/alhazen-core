@@ -604,7 +604,7 @@ impl Demuxer for TsDemuxer {
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         let Some(r) = self.next_raw()? else { return Ok(None) };
         self.update = r.update;
-        Ok(Some(Packet { stream: r.stream, pts: self.ticks_to_time(r.ticks), duration: None, keyframe: r.keyframe, data: r.data, generation: 0 }))
+        Ok(Some(Packet { stream: r.stream, pts: self.ticks_to_time(r.ticks), keyframe: r.keyframe, data: r.data, generation: 0 }))
     }
 
     fn take_stream_update(&mut self) -> Option<StreamInfo> {

@@ -6,54 +6,49 @@ use std::time::Duration;
 
 use super::packet::{decode_packet, decode_until};
 use super::{SubtitleCue, SubtitleFormat, SubtitleTrack};
-use crate::demux::{Codec, Demuxer, Packet, PacketStep, StreamInfo, StreamKind};
+use crate::demux::{Demuxer, PacketStep, StreamInfo, StreamKind, SubtitleCodec, SubtitleTrackInfo, TimedPacket};
 use crate::{Error, Result};
 
-/// Metadata describing an embedded subtitle track reported by a container [`Demuxer`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SubtitleTrackInfo {
-    /// Container-level track id (`StreamInfo::id`).
-    pub id: u32,
-    pub codec: Codec,
-    pub language: Option<String>,
-    pub name: Option<String>,
-    pub default: bool,
-    pub forced: bool,
-}
-
 impl SubtitleTrackInfo {
-    /// Extracts subtitle track metadata from `stream`, returning `None` for non-subtitle streams.
-    pub fn from_stream(stream: &StreamInfo) -> Option<Self> {
-        if stream.kind != StreamKind::Subtitle {
-            return None;
-        }
-        Some(Self {
-            id: stream.id,
-            codec: stream.codec.clone(),
-            language: stream.language.clone(),
-            name: stream.name.clone(),
-            default: stream.default,
-            forced: stream.forced,
-        })
+    /// Look up a zero-based index in the full [`Demuxer::streams`] list without reading packets.
+    /// The subtitle list can have a different order. Use the returned ID for extraction.
+    /// An out-of-range index or a stream without subtitles returns `Ok(None)`.
+    /// Conflicting stream IDs or metadata return an error.
+    ///
+    /// ```
+    /// use alhazen_core::{Result, demux::Demuxer, subtitle::{self, EmbeddedSubtitleTrack, SubtitleTrackInfo}};
+    ///
+    /// fn selected_text(reader: &mut dyn Demuxer, index: usize) -> Result<Option<EmbeddedSubtitleTrack>> {
+    ///     let track = SubtitleTrackInfo::for_stream_index(reader, index)?;
+    ///     let Some(id) = track.filter(|t| t.is_text()).map(|t| t.id) else { return Ok(None) };
+    ///     subtitle::extract_track(reader, id)
+    /// }
+    /// ```
+    pub fn for_stream_index(reader: &dyn Demuxer, index: usize) -> Result<Option<&Self>> {
+        let Some(stream) = reader.streams().get(index) else { return Ok(None) };
+        Ok(resolve_track(reader, stream.id)?.map(|(_, track)| track))
     }
 
     /// Whether this track's codec is a supported text subtitle format that can be decoded into
     /// [`SubtitleCue`]s (as opposed to bitmap formats such as PGS or VobSub).
     pub fn is_text(&self) -> bool {
-        matches!(self.codec, Codec::SubRip | Codec::WebVtt | Codec::Ass | Codec::Tx3g)
+        matches!(
+            self.codec,
+            SubtitleCodec::SubRip | SubtitleCodec::WebVtt | SubtitleCodec::Mp4WebVtt | SubtitleCodec::Ass | SubtitleCodec::Tx3g
+        )
     }
 
     /// Whether packets can be passed to [`super::pgs::Decoder`].
     pub fn is_pgs(&self) -> bool {
-        matches!(&self.codec, Codec::Other(id) if id == "S_HDMV/PGS")
+        self.codec == SubtitleCodec::Pgs
     }
 
     /// Corresponding [`SubtitleFormat`] when directly representable as a text sidecar format.
     pub fn format(&self) -> Option<SubtitleFormat> {
         match self.codec {
-            Codec::SubRip => Some(SubtitleFormat::Srt),
-            Codec::WebVtt => Some(SubtitleFormat::WebVtt),
-            Codec::Ass => Some(SubtitleFormat::Ass),
+            SubtitleCodec::SubRip => Some(SubtitleFormat::Srt),
+            SubtitleCodec::WebVtt | SubtitleCodec::Mp4WebVtt => Some(SubtitleFormat::WebVtt),
+            SubtitleCodec::Ass => Some(SubtitleFormat::Ass),
             _ => None,
         }
     }
@@ -67,14 +62,30 @@ pub struct EmbeddedSubtitleTrack {
     pub track: SubtitleTrack,
 }
 
-/// Validate the requested ID before consuming any packets from a dedicated reader.
-pub(super) fn subtitle_stream(reader: &dyn Demuxer, id: u32) -> Result<Option<&StreamInfo>> {
+fn check_stream_kind(stream: &StreamInfo) -> Result<()> {
+    if stream.kind != StreamKind::Other {
+        return Err(Error::Demux(format!("subtitle track {} references an audio or video stream", stream.id)));
+    }
+    Ok(())
+}
+
+// Resolve a single ID without allocating the maps used for multi-track scans.
+fn resolve_track(reader: &dyn Demuxer, id: u32) -> Result<Option<(&StreamInfo, &SubtitleTrackInfo)>> {
+    let mut tracks = reader.subtitle_tracks().iter().filter(|t| t.id == id);
+    let Some(track) = tracks.next() else { return Ok(None) };
     let mut streams = reader.streams().iter().filter(|stream| stream.id == id);
-    let Some(stream) = streams.next() else { return Ok(None) };
-    if streams.next().is_some() {
+    let Some(stream) = streams.next() else {
+        return Err(Error::Demux(format!("subtitle track references unknown stream {id}")));
+    };
+    if tracks.next().is_some() || streams.next().is_some() {
         return Err(Error::Demux(format!("ambiguous subtitle stream ID {id}")));
     }
-    Ok((stream.kind == StreamKind::Subtitle).then_some(stream))
+    check_stream_kind(stream)?;
+    Ok(Some((stream, track)))
+}
+
+pub(super) fn subtitle_stream(reader: &dyn Demuxer, id: u32, codec: SubtitleCodec) -> Result<Option<&StreamInfo>> {
+    Ok(resolve_track(reader, id)?.and_then(|(stream, track)| (track.codec == codec).then_some(stream)))
 }
 
 /// Whole-track extraction can resolve a missing duration from the next block in display
@@ -91,13 +102,14 @@ impl TrackBuilder {
         Self { info, starts: Vec::new(), cues: Vec::new(), batch_start: 0 }
     }
 
-    fn push(&mut self, packet: &Packet) {
+    fn push(&mut self, sample: &TimedPacket) {
+        let packet = &sample.packet;
         self.starts.push(packet.pts);
-        if packet.duration.is_none() {
+        if sample.duration.is_none() {
             // Only omitted durations get this internal placeholder. Explicit zeroes stay empty.
             self.cues.extend(decode_until(&self.info.codec, packet, packet.pts));
         } else {
-            self.cues.extend(decode_packet(&self.info.codec, packet));
+            self.cues.extend(decode_packet(&self.info.codec, sample));
         }
     }
 
@@ -175,21 +187,34 @@ impl<'a> SubtitleScan<'a> {
     pub fn new(demuxer: &'a mut dyn Demuxer, mut select: impl FnMut(&SubtitleTrackInfo) -> bool) -> Result<Self> {
         let mut tracks = Vec::new();
         let mut text_by_stream = HashMap::new();
-        for stream in demuxer.streams() {
-            if let Some(info) = SubtitleTrackInfo::from_stream(stream).filter(&mut select) {
-                if info.is_text() {
-                    text_by_stream.insert(info.id, tracks.len());
-                }
-                tracks.push(TrackBuilder::new(info));
+        let metadata = demuxer.subtitle_tracks();
+        let mut selected = HashSet::new();
+        for info in metadata.iter().filter(|info| select(info)) {
+            selected.insert(info.id);
+            if info.is_text() {
+                text_by_stream.insert(info.id, tracks.len());
             }
+            tracks.push(TrackBuilder::new(info.clone()));
         }
 
-        // Even an unselected track could have the same ID as a selected text stream.
+        // Even an unselected descriptor can make a selected ID ambiguous.
         let mut seen = HashSet::new();
-        for stream in demuxer.streams() {
-            if text_by_stream.contains_key(&stream.id) && !seen.insert(stream.id) {
-                return Err(Error::Demux(format!("ambiguous subtitle stream ID {}", stream.id)));
+        for track in metadata {
+            if selected.contains(&track.id) && !seen.insert(track.id) {
+                return Err(Error::Demux(format!("ambiguous subtitle stream ID {}", track.id)));
             }
+        }
+        seen.clear();
+        for stream in demuxer.streams() {
+            if selected.contains(&stream.id) {
+                check_stream_kind(stream)?;
+                if !seen.insert(stream.id) {
+                    return Err(Error::Demux(format!("ambiguous subtitle stream ID {}", stream.id)));
+                }
+            }
+        }
+        if seen.len() != selected.len() {
+            return Err(Error::Demux("subtitle track references an unknown stream".into()));
         }
         let state = if text_by_stream.is_empty() { State::End } else { State::Reading };
         Ok(Self { demuxer, tracks, text_by_stream, state })
@@ -219,9 +244,9 @@ impl<'a> SubtitleScan<'a> {
         for _ in 0..steps {
             match self.demuxer.scan_packet(&accepts) {
                 Ok(PacketStep::Skipped) => {}
-                Ok(PacketStep::Packet(packet)) => {
-                    if let Some(&index) = ids.get(&packet.stream) {
-                        self.tracks[index].push(&packet);
+                Ok(PacketStep::Packet(sample)) => {
+                    if let Some(&index) = ids.get(&sample.packet.stream) {
+                        self.tracks[index].push(&sample);
                     }
                 }
                 Ok(PacketStep::End) => {
@@ -273,7 +298,7 @@ pub fn extract_tracks(demuxer: &mut dyn Demuxer) -> Result<Vec<EmbeddedSubtitleT
 /// Extracts a selection of subtitle tracks in container order, in one pass. For example,
 /// `extract_tracks_matching(demuxer, |t| matches!(t.id, 2 | 5))` reads a bilingual pair.
 /// The predicate runs once per subtitle track, before any packet is consumed. Selecting
-/// no text tracks leaves the packet cursor untouched. Ambiguous text stream IDs are errors.
+/// no text tracks leaves the packet cursor untouched. Ambiguous or missing stream IDs are errors.
 /// Timing and bitmap handling follow [`extract_tracks`]. For partial reads see [`SubtitleScan`].
 pub fn extract_tracks_matching(
     demuxer: &mut dyn Demuxer,
@@ -286,6 +311,27 @@ pub fn extract_tracks_matching(
 /// Returns `Ok(None)` if no subtitle track has that id. For a text track this reads from
 /// the current position through EOF. Demuxers may skip unrelated payloads.
 /// Missing durations are resolved as in [`extract_tracks`].
+///
+/// Use a dedicated reader. Listing tracks leaves its packet cursor untouched.
+///
+/// ```
+/// use alhazen_core::{Result, demux::Demuxer, subtitle::{EmbeddedSubtitleTrack, extract_track}};
+///
+/// fn first_text(reader: &mut dyn Demuxer) -> Result<Option<EmbeddedSubtitleTrack>> {
+///     let Some(track) = reader.subtitle_tracks().iter().find(|track| track.is_text()) else {
+///         return Ok(None);
+///     };
+///     let id = track.id;
+///     extract_track(reader, id)
+/// }
+/// ```
 pub fn extract_track(demuxer: &mut dyn Demuxer, track_id: u32) -> Result<Option<EmbeddedSubtitleTrack>> {
-    Ok(extract_tracks_matching(demuxer, |info| info.id == track_id)?.pop())
+    let Some((_, info)) = resolve_track(demuxer, track_id)? else { return Ok(None) };
+    let mut builder = TrackBuilder::new(info.clone());
+    if info.is_text() {
+        while let Some(sample) = demuxer.next_packet_for(track_id)? {
+            builder.push(&sample);
+        }
+    }
+    Ok(Some(builder.finish()))
 }

@@ -148,7 +148,7 @@ impl Registry {
         self.backends.iter().any(|b| match stream.kind {
             StreamKind::Video => b.supports_video(stream),
             StreamKind::Audio => b.supports_audio(stream),
-            StreamKind::Subtitle | StreamKind::Other => false,
+            StreamKind::Other => false,
         })
     }
 

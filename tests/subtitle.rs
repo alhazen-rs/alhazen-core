@@ -3,10 +3,10 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
-use alhazen_core::demux::{Codec, MatroskaDemuxer};
+use alhazen_core::demux::MatroskaDemuxer;
 use alhazen_core::source::MemorySource;
 use alhazen_core::subtitle::{
-    EmbeddedSubtitleTrack, HlsVttAssembler, SrtError, SubtitleCue, SubtitleError, SubtitleFormat,
+    EmbeddedSubtitleTrack, HlsVttAssembler, SrtError, SubtitleCodec, SubtitleCue, SubtitleError, SubtitleFormat,
     SubtitleScan, SubtitleTrack, SubtitleTrackInfo, VttSegment, VttTimestampMap, extract_track, extract_tracks,
     extract_tracks_matching, parse_vtt_segment_bytes,
 };
@@ -291,14 +291,18 @@ fn matroska_pgs_uses_composition_timing_across_blocks() {
 
     let source = MemorySource::new(synthetic_mkv_with_subtitles(), "bitmap.mkv");
     let mut d = MatroskaDemuxer::open(Box::new(source)).unwrap();
-    let info = d.streams().iter().filter_map(SubtitleTrackInfo::from_stream).find(|t| t.is_pgs()).unwrap();
+    let info = d.subtitle_tracks().iter().find(|t| t.is_pgs()).unwrap();
     assert!(!info.is_text());
+    let id = info.id;
+    let stream = d.streams().iter().find(|s| s.id == id).unwrap();
+    assert_eq!(stream.kind, alhazen_core::demux::StreamKind::Other);
+    assert_eq!(stream.codec, alhazen_core::demux::Codec::Other("S_HDMV/PGS".into()));
     let mut decoder = Decoder::default();
     for _ in 0..3 {
-        let packet = d.next_packet_for(info.id).unwrap().unwrap();
+        let packet = d.next_packet_for(id).unwrap().unwrap();
         assert!(decoder.push(&packet).unwrap().is_none());
     }
-    let end = d.next_packet_for(info.id).unwrap().unwrap();
+    let end = d.next_packet_for(id).unwrap().unwrap();
     let display = decoder.push(&end).unwrap().unwrap();
     assert_eq!(display.start, Duration::from_secs(1));
     assert_eq!(display.end, Some(Duration::from_secs(2)));
@@ -307,7 +311,7 @@ fn matroska_pgs_uses_composition_timing_across_blocks() {
     let region = &display.regions[0];
     assert_eq!((region.x, region.y, region.width, region.height), (12, 8, 1, 1));
     assert_eq!(region.bgra, [255; 4]);
-    assert!(d.next_packet_for(info.id).unwrap().is_none());
+    assert!(d.next_packet_for(id).unwrap().is_none());
     decoder.finish().unwrap();
 }
 
@@ -592,6 +596,7 @@ fn selecting_a_duplicate_matroska_id_never_mixes_tracks() {
     let id = bytes.windows(3).position(|b| b == [0xd7, 0x81, 2]).unwrap();
     bytes[id + 2] = 1;
     let mut d = MatroskaDemuxer::open(Box::new(MemorySource::new(bytes, "duplicate.mkv"))).unwrap();
+    assert!(SubtitleTrackInfo::for_stream_index(&d, 0).is_err());
     assert!(extract_track(&mut d, 1).is_err());
     assert!(extract_tracks_matching(&mut d, |t| t.forced).is_err());
     assert!(extract_tracks(&mut d).is_err());
@@ -607,7 +612,7 @@ fn extracts_embedded_matroska_subtitle_tracks_end_to_end() {
 
     // Track 1: S_TEXT/UTF8
     assert_eq!(tracks[0].info.id, 1);
-    assert_eq!(tracks[0].info.codec, Codec::SubRip);
+    assert_eq!(tracks[0].info.codec, SubtitleCodec::SubRip);
     assert_eq!(tracks[0].info.language.as_deref(), Some("en-US"));
     assert_eq!(tracks[0].info.name.as_deref(), Some("English"));
     assert!(tracks[0].info.default);
@@ -621,7 +626,7 @@ fn extracts_embedded_matroska_subtitle_tracks_end_to_end() {
 
     // Track 2: S_TEXT/ASS (drawing filtered out, dialogue kept)
     assert_eq!(tracks[1].info.id, 2);
-    assert_eq!(tracks[1].info.codec, Codec::Ass);
+    assert_eq!(tracks[1].info.codec, SubtitleCodec::Ass);
     assert_eq!(tracks[1].info.language.as_deref(), Some("zh-Hans"));
     assert_eq!(tracks[1].info.name.as_deref(), Some("简体中文"));
     assert!(!tracks[1].info.default);
@@ -635,7 +640,7 @@ fn extracts_embedded_matroska_subtitle_tracks_end_to_end() {
 
     // Track 3: S_HDMV/PGS bitmap track surfaced with metadata and empty text track
     assert_eq!(tracks[2].info.id, 3);
-    assert_eq!(tracks[2].info.codec, Codec::Other("S_HDMV/PGS".into()));
+    assert_eq!(tracks[2].info.codec, SubtitleCodec::Pgs);
     assert_eq!(tracks[2].info.language.as_deref(), Some("jpn"));
     assert_eq!(tracks[2].info.name.as_deref(), Some("Japanese PGS"));
     assert!(!tracks[2].info.is_text());
@@ -674,7 +679,7 @@ fn hls_vtt_assembler_public_api_handles_utf8_bom_and_dedup() {
 
 #[cfg(feature = "native")]
 #[test]
-fn mp4_streams_keep_container_order_even_when_track_ids_decrease() {
+fn mp4_subtitles_keep_container_order_without_reordering_the_general_stream_list() {
     use alhazen_core::demux::{Demuxer, Mp4Demuxer};
 
     // Synthetic tx3g tracks with a one-second cue followed by a clearing sample.
@@ -682,7 +687,14 @@ fn mp4_streams_keep_container_order_even_when_track_ids_decrease() {
     let open = || Mp4Demuxer::open(Box::new(MemorySource::new(bytes.clone(), "text.mp4"))).unwrap();
     let mut demuxer = open();
     let ids: Vec<_> = demuxer.streams().iter().map(|s| s.id).collect();
-    assert_eq!(ids, [42, 7]);
+    assert_eq!(ids, [7, 42]);
+    let subtitle_ids: Vec<_> = demuxer.subtitle_tracks().iter().map(|t| t.id).collect();
+    assert_eq!(subtitle_ids, [42, 7]);
+    let selected = SubtitleTrackInfo::for_stream_index(&demuxer, 0).unwrap().unwrap();
+    assert_eq!(selected.id, 7);
+    let id = selected.id;
+    let track = extract_track(&mut open(), id).unwrap().unwrap();
+    assert_eq!(track.track.cues()[0].text, "Second");
     for (id, text) in [(42, "First"), (7, "Second")] {
         let track = extract_track(&mut open(), id).unwrap().unwrap().track;
         assert_eq!(track.cues().len(), 1);
@@ -727,4 +739,38 @@ fn mp4_duplicate_track_ids_are_ambiguous() {
     let id = bytes.windows(4).rposition(|s| s == b"tkhd").unwrap() + 16;
     bytes[id..id + 4].copy_from_slice(&42u32.to_be_bytes());
     assert!(Mp4Demuxer::open(Box::new(MemorySource::new(bytes, "duplicate.mp4"))).is_err());
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn mp4_audio_handlers_are_never_advertised_as_subtitles() {
+    use alhazen_core::demux::{Demuxer, Mp4Demuxer, StreamKind};
+
+    // A conflicting tx3g entry must not put the same track in both lists.
+    let mut bytes = include_bytes!("fixtures/text_tracks.mp4").to_vec();
+    let handler = bytes.windows(4).position(|s| s == b"sbtl").unwrap();
+    bytes[handler..handler + 4].copy_from_slice(b"soun");
+    let d = Mp4Demuxer::open(Box::new(MemorySource::new(bytes, "conflict.mp4"))).unwrap();
+    assert_eq!(d.streams().iter().find(|s| s.id == 42).unwrap().kind, StreamKind::Audio);
+    assert_eq!(d.subtitle_tracks().len(), 1);
+    assert_eq!(d.subtitle_tracks()[0].id, 7);
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn mp4_default_streams_keep_their_pre_subtitle_order() {
+    use alhazen_core::demux::{Demuxer, Mp4Demuxer, StreamKind};
+
+    // Only inspect metadata. Keep the two track IDs in descending file order.
+    for (handler, kind) in [(b"soun", StreamKind::Audio), (b"vide", StreamKind::Video)] {
+        let mut bytes = include_bytes!("fixtures/text_tracks.mp4").to_vec();
+        while let Some(at) = bytes.windows(4).position(|s| s == b"sbtl") {
+            bytes[at..at + 4].copy_from_slice(handler);
+        }
+        let d = Mp4Demuxer::open(Box::new(MemorySource::new(bytes, "tracks.mp4"))).unwrap();
+        assert!(d.subtitle_tracks().is_empty());
+        assert!(SubtitleTrackInfo::for_stream_index(&d, 0).unwrap().is_none());
+        let first = d.streams().iter().find(|s| s.kind == kind && s.default).unwrap();
+        assert_eq!(first.id, 7);
+    }
 }

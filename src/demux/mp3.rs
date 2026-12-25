@@ -150,7 +150,7 @@ impl Demuxer for Mp3Demuxer {
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         let Some((n, _, data)) = self.frames.next()? else { return Ok(None) };
-        Ok(Some(Packet { stream: 0, pts: self.time(n), duration: None, keyframe: true, data, generation: 0 }))
+        Ok(Some(Packet { stream: 0, pts: self.time(n), keyframe: true, data, generation: 0 }))
     }
 
     fn seek(&mut self, target: Duration) -> Result<Duration> {

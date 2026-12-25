@@ -400,7 +400,7 @@ impl OggDemuxer {
         };
         self.next_start = starts.last().zip(counts.last()).map(|(s, c)| s + c);
         for (data, start) in complete.into_iter().zip(starts) {
-            self.ready.push_back(Packet { stream: 0, pts: self.time(start), duration: None, keyframe: true, data, generation: 0 });
+            self.ready.push_back(Packet { stream: 0, pts: self.time(start), keyframe: true, data, generation: 0 });
         }
     }
 

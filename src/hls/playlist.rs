@@ -1,6 +1,7 @@
 //! M3U8 playlists (RFC 8216): master playlists (variants, audio renditions) and media playlists
 //! (segments). Pure parsing: no I/O.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use url::Url;
@@ -17,14 +18,12 @@ pub enum Playlist {
     Media(MediaPlaylist),
 }
 
-/// The variants of one presentation, and their alternative audio and subtitle renditions.
+/// The variants of one presentation, and their alternative audio.
 #[derive(Clone, Debug, Default)]
 pub struct MasterPlaylist {
     pub variants: Vec<VariantStream>,
     /// `EXT-X-MEDIA` renditions with `TYPE=AUDIO`.
     pub audio: Vec<Rendition>,
-    /// `EXT-X-MEDIA` renditions with `TYPE=SUBTITLES` (WebVTT).
-    pub subtitles: Vec<Rendition>,
 }
 
 /// One `EXT-X-STREAM-INF` entry: the same content at one bitrate/resolution.
@@ -40,11 +39,9 @@ pub struct VariantStream {
     pub frame_rate: Option<f64>,
     /// `GROUP-ID` of the audio renditions that go with this variant.
     pub audio_group: Option<String>,
-    /// `GROUP-ID` of the subtitle renditions (`TYPE=SUBTITLES`) that go with this variant.
-    pub subtitle_group: Option<String>,
 }
 
-/// An alternative audio or subtitle playlist (`EXT-X-MEDIA:TYPE=AUDIO` / `TYPE=SUBTITLES`).
+/// An alternative audio playlist (`EXT-X-MEDIA:TYPE=AUDIO`).
 #[derive(Clone, Debug)]
 pub struct Rendition {
     pub group: String,
@@ -54,7 +51,6 @@ pub struct Rendition {
     pub uri: Option<Url>,
     pub default: bool,
     pub autoselect: bool,
-    pub forced: bool,
     pub channels: Option<String>,
 }
 
@@ -132,9 +128,48 @@ pub struct InitSection {
     pub byte_range: Option<(u64, u64)>,
 }
 
+/// A WebVTT rendition offered by a variant in an HLS master playlist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SubtitleRendition {
+    pub name: String,
+    pub language: Option<String>,
+    pub default: bool,
+    pub forced: bool,
+    pub uri: Url,
+}
+
+/// Keep subtitle selection separate from the public audio/variant descriptors.
+#[derive(Default)]
+pub(super) struct SubtitleGroups {
+    by_variant: Vec<Option<String>>,
+    groups: HashMap<String, Vec<SubtitleRendition>>,
+}
+
+impl SubtitleGroups {
+    pub fn for_variant(&self, index: usize) -> &[SubtitleRendition] {
+        self.by_variant.get(index).and_then(Option::as_ref)
+            .and_then(|name| self.groups.get(name)).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+}
+
 /// Parses a playlist; relative URIs are resolved against `base` (the playlist's own URL, after
 /// redirects).
 pub fn parse(text: &str, base: &Url) -> Result<Playlist> {
+    parse_inner(text, base, None)
+}
+
+pub(super) fn parse_with_subtitles(text: &str, base: &Url) -> Result<(Playlist, SubtitleGroups)> {
+    let mut groups = SubtitleGroups::default();
+    let playlist = parse_inner(text, base, Some(&mut groups))?;
+    Ok((playlist, groups))
+}
+
+fn parse_inner(text: &str, base: &Url, mut subtitles: Option<&mut SubtitleGroups>) -> Result<Playlist> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.lines().enumerate().map(|(i, l)| (i + 1, l.trim()));
     if lines.next().map(|(_, l)| l) != Some("#EXTM3U") {
@@ -176,19 +211,32 @@ pub fn parse(text: &str, base: &Url) -> Result<Playlist> {
                 }
                 "EXT-X-MEDIA" => {
                     let a = attributes(value);
-                    let target = match attr(&a, "TYPE") {
-                        Some("AUDIO") => &mut master.audio,
-                        Some("SUBTITLES") => &mut master.subtitles,
-                        _ => continue,
-                    };
-                    target.push(Rendition {
+                    if attr(&a, "TYPE") == Some("SUBTITLES") {
+                        // A broken optional rendition must not prevent AV playback.
+                        if let Some(subs) = subtitles.as_deref_mut()
+                            && let Some(group) = attr(&a, "GROUP-ID")
+                            && let Some(uri) = attr(&a, "URI").and_then(|s| base.join(s).ok())
+                        {
+                            subs.groups.entry(group.to_owned()).or_default().push(SubtitleRendition {
+                                name: attr(&a, "NAME").unwrap_or_default().to_owned(),
+                                language: attr(&a, "LANGUAGE").map(str::to_owned),
+                                default: attr(&a, "DEFAULT") == Some("YES"),
+                                forced: attr(&a, "FORCED") == Some("YES"),
+                                uri,
+                            });
+                        }
+                        continue;
+                    }
+                    if attr(&a, "TYPE") != Some("AUDIO") {
+                        continue;
+                    }
+                    master.audio.push(Rendition {
                         group: attr(&a, "GROUP-ID").ok_or_else(|| err(n, "EXT-X-MEDIA without GROUP-ID"))?.to_owned(),
                         name: attr(&a, "NAME").unwrap_or_default().to_owned(),
                         language: attr(&a, "LANGUAGE").map(str::to_owned),
                         uri: attr(&a, "URI").map(|u| resolve(n, u)).transpose()?,
                         default: attr(&a, "DEFAULT") == Some("YES"),
                         autoselect: attr(&a, "AUTOSELECT") == Some("YES"),
-                        forced: attr(&a, "FORCED") == Some("YES"),
                         channels: attr(&a, "CHANNELS").map(str::to_owned),
                     });
                 }
@@ -258,6 +306,9 @@ pub fn parse(text: &str, base: &Url) -> Result<Playlist> {
             let bandwidth = attr(&a, "BANDWIDTH")
                 .and_then(|b| b.parse().ok())
                 .ok_or_else(|| err(vn, "EXT-X-STREAM-INF without BANDWIDTH"))?;
+            if let Some(subs) = subtitles.as_deref_mut() {
+                subs.by_variant.push(attr(&a, "SUBTITLES").map(str::to_owned));
+            }
             master.variants.push(VariantStream {
                 uri,
                 bandwidth,
@@ -271,7 +322,6 @@ pub fn parse(text: &str, base: &Url) -> Result<Playlist> {
                 }),
                 frame_rate: attr(&a, "FRAME-RATE").and_then(|f| f.parse().ok()),
                 audio_group: attr(&a, "AUDIO").map(str::to_owned),
-                subtitle_group: attr(&a, "SUBTITLES").map(str::to_owned),
             });
             continue;
         }
@@ -368,14 +418,14 @@ mod tests {
     #[test]
     fn master_with_variants_audio_and_subtitle_groups() {
         let text = "\u{feff}#EXTM3U\r\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",URI=\"audio/en.m3u8\"\r\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Chinese\",LANGUAGE=\"zh\",FORCED=YES,URI=\"subs/zh.m3u8\"\r\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,AVERAGE-BANDWIDTH=1000000,CODECS=\"avc1.4d401f,mp4a.40.2\",RESOLUTION=640x360,FRAME-RATE=29.970,AUDIO=\"aud\",SUBTITLES=\"subs\"\r\nlow/index.m3u8\r\n#EXT-X-STREAM-INF:BANDWIDTH=2560000,RESOLUTION=1280x720\r\nhttps://other.example.net/hi.m3u8\r\n";
-        let Playlist::Master(m) = parse(text, &base()).unwrap() else { panic!("not a master playlist") };
+        let (Playlist::Master(m), subs) = parse_with_subtitles(text, &base()).unwrap() else { panic!("not a master playlist") };
         assert_eq!(m.variants.len(), 2);
         let v = &m.variants[0];
         assert_eq!(v.uri.as_str(), "https://cdn.example.com/path/low/index.m3u8");
         assert_eq!((v.bandwidth, v.average_bandwidth, v.resolution), (1_280_000, Some(1_000_000), Some((640, 360))));
         assert_eq!(v.codecs, ["avc1.4d401f", "mp4a.40.2"], "a quoted comma does not split the attribute list");
         assert_eq!(v.audio_group.as_deref(), Some("aud"));
-        assert_eq!(v.subtitle_group.as_deref(), Some("subs"));
+        assert!(subs.for_variant(1).is_empty());
         assert!((v.frame_rate.unwrap() - 29.97).abs() < 1e-6);
         assert_eq!(m.variants[1].uri.as_str(), "https://other.example.net/hi.m3u8");
         assert!(m.variants[1].codecs.is_empty());
@@ -383,10 +433,10 @@ mod tests {
         let a = &m.audio[0];
         assert_eq!((a.group.as_str(), a.name.as_str(), a.language.as_deref(), a.default), ("aud", "English", Some("en"), true));
         assert_eq!(a.uri.as_ref().unwrap().as_str(), "https://cdn.example.com/path/audio/en.m3u8");
-        assert_eq!(m.subtitles.len(), 1);
-        let s = &m.subtitles[0];
-        assert_eq!((s.group.as_str(), s.name.as_str(), s.language.as_deref(), s.forced), ("subs", "Chinese", Some("zh"), true));
-        assert_eq!(s.uri.as_ref().unwrap().as_str(), "https://cdn.example.com/path/subs/zh.m3u8");
+        assert_eq!(subs.for_variant(0).len(), 1);
+        let s = &subs.for_variant(0)[0];
+        assert_eq!((s.name.as_str(), s.language.as_deref(), s.forced), ("Chinese", Some("zh"), true));
+        assert_eq!(s.uri.as_str(), "https://cdn.example.com/path/subs/zh.m3u8");
     }
 
     #[test]

@@ -5,8 +5,7 @@ use std::io::BufRead;
 use std::time::Duration;
 
 use super::{Decoder, Display, END, Header, PCS, invalid, sup::Segments, take_segment};
-use crate::demux::Demuxer;
-use crate::subtitle::SubtitleTrackInfo;
+use crate::demux::{Demuxer, SubtitleCodec, TimedPacket};
 use crate::subtitle::extract::subtitle_stream;
 use crate::Result;
 
@@ -57,13 +56,12 @@ impl Track {
     /// Read one embedded PGS track through EOF on a separate demuxer.
     /// Missing or non-PGS IDs return `None` without reading any packets.
     pub fn extract(reader: &mut dyn Demuxer, id: u32) -> Result<Option<Self>> {
-        let Some(stream) = subtitle_stream(reader, id)? else { return Ok(None) };
-        if !SubtitleTrackInfo::from_stream(stream).is_some_and(|info| info.is_pgs()) {
+        if subtitle_stream(reader, id, SubtitleCodec::Pgs)?.is_none() {
             return Ok(None);
         }
         let mut index = Index::default();
-        while let Some(packet) = reader.next_packet_for(id)? {
-            index.push(&packet.data, packet.pts, packet.duration)?;
+        while let Some(TimedPacket { packet, duration }) = reader.next_packet_for(id)? {
+            index.push(&packet.data, packet.pts, duration)?;
         }
         index.finish().map(Some)
     }

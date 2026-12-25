@@ -210,14 +210,22 @@ Replace the displayed subtitles with the query result, clearing them when it is 
 Seeking and speed changes need no separate subtitle clock. The application chooses
 the file and renders the text.
 
-For container-embedded subtitle tracks (Matroska `S_TEXT/UTF8`, `S_TEXT/WEBVTT`, `S_TEXT/ASS`,
-and MP4 `tx3g`, `wvtt`), `subtitle::extract_tracks` / `extract_track` extract cues directly
-through any `Demuxer` without `ffmpeg`, while also reporting bitmap tracks (`info.is_text() ==
-false`). Single packets can also be decoded incrementally with `subtitle::decode_packet` and
-`SubtitleTrack::push_cue`. Extracting text consumes the demuxer through EOF. Use a separate
-reader for playback and perform extraction off the UI thread. For Matroska and MP4,
-`streams()` follows container order. Pass the selected stream's `id` to `extract_track`.
-IDs can have gaps or appear out of numerical order. For a bilingual pair, use
+For Matroska and MP4, `Demuxer::subtitle_tracks()` lists embedded subtitles in
+container order without advancing the reader. Each `SubtitleTrackInfo` gives the
+subtitle codec, language, name and selection flags. The corresponding entry in
+`streams()` keeps `StreamKind::Other`. Pass the track's `id` to `subtitle::extract_track`.
+IDs can have gaps or appear out of numerical order. For a selection from the full
+stream list, use `SubtitleTrackInfo::for_stream_index(&demuxer, index)?` first.
+MP4 keeps `streams()` in track-ID order for playback, while `subtitle_tracks()`
+follows the file's track order. The two lists can have different indices.
+
+`subtitle::extract_tracks` reads Matroska `S_TEXT/UTF8`, `S_TEXT/WEBVTT`, `S_TEXT/ASS`
+and MP4 `tx3g` and `wvtt` as text. Bitmap tracks return metadata and an empty text
+track. Use `is_text()` or `is_pgs()` to choose a decoder. For single text samples,
+`next_packet_for(id)` returns a `TimedPacket` that `subtitle::decode_packet` takes
+along with the track's `SubtitleCodec`. Extracting a whole text track consumes the
+reader through EOF. Use a separate reader for playback and extract off the UI thread.
+For a bilingual pair, use
 `subtitle::extract_tracks_matching(&mut demuxer, |t| matches!(t.id, 2 | 5))` to read
 both tracks in one pass. MP4 uses its sample index. Local seekable Matroska files
 still require walking block headers, but can skip unrelated payloads.

@@ -14,6 +14,7 @@ mod mp4;
 pub(crate) mod mpeg_audio;
 #[cfg(feature = "native")]
 mod ogg;
+mod subtitle;
 #[cfg(feature = "native")]
 mod ts;
 pub(crate) mod tags;
@@ -41,6 +42,7 @@ pub use mp4::Mp4Demuxer;
 pub(crate) use mp4::parse_esds as mp4_parse_esds;
 #[cfg(feature = "native")]
 pub use ogg::OggDemuxer;
+pub use subtitle::{SubtitleCodec, SubtitleTrackInfo};
 #[cfg(feature = "native")]
 pub use ts::{TsDemuxer, VideoParams};
 #[cfg(feature = "hls")]
@@ -55,7 +57,6 @@ use crate::source::MediaSource;
 pub enum StreamKind {
     Video,
     Audio,
-    Subtitle,
     Other,
 }
 
@@ -81,14 +82,6 @@ pub enum Codec {
     Alac,
     /// Uncompressed PCM audio.
     Pcm(PcmFormat),
-    /// SubRip / UTF-8 plain text subtitles (Matroska `S_TEXT/UTF8`, `S_TEXT/ASCII`).
-    SubRip,
-    /// WebVTT subtitles (Matroska `S_TEXT/WEBVTT`, MP4 `wvtt`).
-    WebVtt,
-    /// ASS / SSA subtitles (Matroska `S_TEXT/ASS`, `S_TEXT/SSA`).
-    Ass,
-    /// 3GPP / QuickTime Timed Text subtitles (MP4 `tx3g`, `text`).
-    Tx3g,
     Other(String),
 }
 
@@ -133,9 +126,6 @@ impl Codec {
             "A_PCM/INT/LIT" => Codec::Pcm(PcmFormat::int(0, false, true)),
             "A_PCM/INT/BIG" => Codec::Pcm(PcmFormat::int(0, true, true)),
             "A_PCM/FLOAT/IEEE" => Codec::Pcm(PcmFormat::float(0, false)),
-            "S_TEXT/UTF8" | "S_TEXT/ASCII" => Codec::SubRip,
-            "S_TEXT/WEBVTT" => Codec::WebVtt,
-            "S_TEXT/ASS" | "S_TEXT/SSA" => Codec::Ass,
             id if id.starts_with("A_AAC") => Codec::Aac,
             other => Codec::Other(other.to_owned()),
         }
@@ -157,8 +147,6 @@ impl Codec {
             "ec-3" => Codec::Eac3,
             "fLaC" => Codec::Flac,
             "alac" => Codec::Alac,
-            "tx3g" | "text" => Codec::Tx3g,
-            "wvtt" => Codec::WebVtt,
             _ => Codec::Other(s.to_owned()),
         }
     }
@@ -191,12 +179,6 @@ pub struct StreamInfo {
     pub extradata: Option<Vec<u8>>,
     /// Container "default track" flag (true when the container has no such flag).
     pub default: bool,
-    /// Container "forced track" flag (e.g. forced subtitles for foreign dialogue).
-    pub forced: bool,
-    /// ISO 639 / BCP-47 language tag as signalled by the container, when present.
-    pub language: Option<String>,
-    /// Human-readable track title/name as signalled by the container, when present.
-    pub name: Option<String>,
     /// Audio only: samples per second and channel count (0 when unknown).
     pub sample_rate: u32,
     pub channels: u16,
@@ -232,9 +214,6 @@ impl StreamInfo {
             duration: None,
             extradata: None,
             default: true,
-            forced: false,
-            language: None,
-            name: None,
             sample_rate: 0,
             channels: 0,
             codec_delay: Duration::ZERO,
@@ -253,17 +232,23 @@ impl StreamInfo {
 pub struct Packet {
     pub stream: u32,
     pub pts: Duration,
-    /// Presentation duration of this packet, when the container states it (e.g. subtitle cues).
-    pub duration: Option<Duration>,
     pub keyframe: bool,
     pub data: Vec<u8>,
     /// Set by the pipeline, not the demuxer: the seek generation this packet belongs to.
     pub generation: u64,
 }
 
+/// A filtered read retains the presentation duration when the container provides one.
+/// Zero denotes an explicitly empty interval. Missing durations can be inferred at EOF.
+#[derive(Clone, Debug)]
+pub struct TimedPacket {
+    pub packet: Packet,
+    pub duration: Option<Duration>,
+}
+
 /// One step of a filtered read. A skipped block is progress, even on a sparse stream.
 pub enum PacketStep {
-    Packet(Packet),
+    Packet(TimedPacket),
     Skipped,
     End,
 }
@@ -272,27 +257,32 @@ pub trait Demuxer: Send {
     fn streams(&self) -> &[StreamInfo];
     /// `Ok(None)` at end of stream.
     fn next_packet(&mut self) -> Result<Option<Packet>>;
-    /// Consumes packets up to and including the next packet with this stream ID.
-    /// Indexed demuxers can skip unrelated payloads without reading them.
-    fn next_packet_for(&mut self, stream: u32) -> Result<Option<Packet>> {
-        self.next_packet_matching(&|id| id == stream)
+    /// Embedded subtitles in container order. IDs refer to entries in [`Self::streams`].
+    /// The corresponding stream kind stays [`StreamKind::Other`]. Each track ID must be unique.
+    /// Reading this list never advances the packet cursor. The default reports no tracks.
+    ///
+    /// For a selection from the full stream list, use [`SubtitleTrackInfo::for_stream_index`].
+    fn subtitle_tracks(&self) -> &[SubtitleTrackInfo] {
+        &[]
     }
-    /// Like [`Self::next_packet_for`] for a set of streams. The predicate must be stable:
-    /// it can be called on a block header before the payload is read, or on each laced frame.
-    fn next_packet_matching(&mut self, accepts: &dyn Fn(u32) -> bool) -> Result<Option<Packet>> {
+    /// Consume packets up to and including the next packet with this stream ID.
+    /// Shares a cursor with [`Self::next_packet`]. Use a separate reader for extraction.
+    fn next_packet_for(&mut self, stream: u32) -> Result<Option<TimedPacket>> {
         loop {
-            match self.scan_packet(accepts)? {
-                PacketStep::Packet(packet) => return Ok(Some(packet)),
+            match self.scan_packet(&|id| id == stream)? {
+                PacketStep::Packet(sample) => return Ok(Some(sample)),
                 PacketStep::Skipped => continue,
                 PacketStep::End => return Ok(None),
             }
         }
     }
-    /// Advance one unit without searching indefinitely for a matching stream. By default
-    /// this reads one packet. Containers may skip a sample or a whole block by its header.
+    /// Advance one unit without searching indefinitely for a match. Keep the predicate
+    /// stable across calls. A container may skip a block before reading its payload.
+    /// Override this to include container durations. The default wraps [`Self::next_packet`]
+    /// with an unknown duration, allowing whole-track extraction to infer end times.
     fn scan_packet(&mut self, accepts: &dyn Fn(u32) -> bool) -> Result<PacketStep> {
         Ok(match self.next_packet()? {
-            Some(p) if accepts(p.stream) => PacketStep::Packet(p),
+            Some(packet) if accepts(packet.stream) => PacketStep::Packet(TimedPacket { packet, duration: None }),
             Some(_) => PacketStep::Skipped,
             None => PacketStep::End,
         })

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::ebml::{EbmlReader, Header, id};
 use super::metadata::{CoverPick, Field, MAX_PICTURE, MAX_TEXT};
-use super::{Codec, Demuxer, Metadata, Packet, PacketStep, StreamInfo, StreamKind};
+use super::{Codec, Demuxer, Metadata, Packet, PacketStep, StreamInfo, StreamKind, SubtitleCodec, SubtitleTrackInfo, TimedPacket};
 use crate::source::MediaSource;
 use crate::{Error, Result};
 
@@ -16,6 +16,7 @@ const TRACK_TYPE_SUBTITLE: u64 = 17;
 pub struct MatroskaDemuxer {
     r: EbmlReader,
     streams: Vec<StreamInfo>,
+    subtitles: Vec<SubtitleTrackInfo>,
     scale_ns: u64,
     segment_start: u64,
     /// Absolute end of the Segment, when its size is known. EOF before it means truncation.
@@ -28,7 +29,7 @@ pub struct MatroskaDemuxer {
     need_keyframe: bool,
     video_track: Option<u32>,
     /// Frames split out of a laced block, returned before reading further.
-    pending: VecDeque<Packet>,
+    pending: VecDeque<TimedPacket>,
     /// Per-track DefaultDuration, used to timestamp laced frames after the first.
     default_durations: HashMap<u32, Duration>,
     metadata: Option<Metadata>,
@@ -57,6 +58,7 @@ impl MatroskaDemuxer {
         let mut d = MatroskaDemuxer {
             r,
             streams: Vec::new(),
+            subtitles: Vec::new(),
             scale_ns: 1_000_000,
             segment_start: segment.data_start,
             segment_end: segment.size.map(|size| segment.data_start + size),
@@ -298,6 +300,10 @@ impl MatroskaDemuxer {
             let mut info = StreamInfo::new(0, StreamKind::Other, Codec::Other(String::new()));
             let mut default_duration = None;
             let mut bit_depth = 0u16;
+            let mut track_type = 0;
+            let mut codec_id = String::new();
+            let mut name = None;
+            let mut forced = false;
             let mut language_legacy = None;
             let mut language_bcp47 = None;
             while self.r.position() < entry_end {
@@ -305,21 +311,14 @@ impl MatroskaDemuxer {
                 let size = known(c)?;
                 match c.id {
                     id::TRACK_NUMBER => info.id = self.r.read_uint(size)? as u32,
-                    id::TRACK_TYPE => {
-                        info.kind = match self.r.read_uint(size)? {
-                            TRACK_TYPE_VIDEO => StreamKind::Video,
-                            TRACK_TYPE_AUDIO => StreamKind::Audio,
-                            TRACK_TYPE_SUBTITLE => StreamKind::Subtitle,
-                            _ => StreamKind::Other,
-                        }
-                    }
-                    id::CODEC_ID => info.codec = Codec::from_matroska_id(&self.r.read_string(size)?),
+                    id::TRACK_TYPE => track_type = self.r.read_uint(size)?,
+                    id::CODEC_ID => codec_id = self.r.read_string(size)?,
                     id::CODEC_PRIVATE => info.extradata = Some(self.r.read_bytes(size)?),
                     id::NAME => {
                         let s = self.r.read_string(size)?;
                         let s = s.trim_matches(|ch: char| ch == '\0' || ch.is_whitespace());
                         if !s.is_empty() {
-                            info.name = Some(s.to_owned());
+                            name = Some(s.to_owned());
                         }
                     }
                     id::LANGUAGE => {
@@ -337,7 +336,7 @@ impl MatroskaDemuxer {
                         }
                     }
                     id::FLAG_DEFAULT => info.default = self.r.read_uint(size)? != 0,
-                    id::FLAG_FORCED => info.forced = self.r.read_uint(size)? != 0,
+                    id::FLAG_FORCED => forced = self.r.read_uint(size)? != 0,
                     id::CODEC_DELAY => info.codec_delay = Duration::from_nanos(self.r.read_uint(size)?),
                     id::SEEK_PRE_ROLL => info.seek_preroll = Duration::from_nanos(self.r.read_uint(size)?),
                     id::DEFAULT_DURATION => default_duration = Some(Duration::from_nanos(self.r.read_uint(size)?)),
@@ -426,8 +425,26 @@ impl MatroskaDemuxer {
                 }
             }
             if info.id != 0 {
-                // RFC 9559: LanguageBCP47 overrides legacy ISO 639-2 Language when present.
-                info.language = language_bcp47.or(language_legacy);
+                info.kind = match track_type {
+                    TRACK_TYPE_VIDEO => StreamKind::Video,
+                    TRACK_TYPE_AUDIO => StreamKind::Audio,
+                    _ => StreamKind::Other,
+                };
+                info.codec = Codec::from_matroska_id(&codec_id);
+                if track_type == TRACK_TYPE_SUBTITLE {
+                    let codec = match codec_id.as_str() {
+                        "S_TEXT/UTF8" | "S_TEXT/ASCII" => SubtitleCodec::SubRip,
+                        "S_TEXT/WEBVTT" => SubtitleCodec::WebVtt,
+                        "S_TEXT/ASS" | "S_TEXT/SSA" => SubtitleCodec::Ass,
+                        "S_HDMV/PGS" => SubtitleCodec::Pgs,
+                        _ => SubtitleCodec::Other(codec_id),
+                    };
+                    self.subtitles.push(SubtitleTrackInfo {
+                        id: info.id, codec, name, default: info.default, forced,
+                        // RFC 9559: LanguageBCP47 overrides legacy ISO 639-2 Language.
+                        language: language_bcp47.or(language_legacy),
+                    });
+                }
                 if info.kind == StreamKind::Audio && info.channels == 0 {
                     info.channels = 1; // Matroska default
                 }
@@ -523,13 +540,9 @@ impl MatroskaDemuxer {
         if lacing == 0 {
             let mut payload = data;
             payload.drain(..header_len);
-            self.pending.push_back(Packet {
-                stream: track,
-                pts,
+            self.pending.push_back(TimedPacket {
+                packet: Packet { stream: track, pts, keyframe, data: payload, generation: 0 },
                 duration: block_duration.or(default_dur),
-                keyframe,
-                data: payload,
-                generation: 0,
             });
             return;
         }
@@ -539,13 +552,10 @@ impl MatroskaDemuxer {
         };
         let step = default_dur.unwrap_or_default();
         for (i, frame) in frames.into_iter().enumerate() {
-            self.pending.push_back(Packet {
-                stream: track,
-                pts: pts + step * i as u32,
+            let pts = pts + step * i as u32;
+            self.pending.push_back(TimedPacket {
+                packet: Packet { stream: track, pts, keyframe, data: frame.to_vec(), generation: 0 },
                 duration: default_dur,
-                keyframe,
-                data: frame.to_vec(),
-                generation: 0,
             });
         }
     }
@@ -618,6 +628,10 @@ impl Demuxer for MatroskaDemuxer {
         &self.streams
     }
 
+    fn subtitle_tracks(&self) -> &[SubtitleTrackInfo] {
+        &self.subtitles
+    }
+
     fn metadata(&self) -> Option<&Metadata> {
         self.metadata.as_ref()
     }
@@ -629,7 +643,7 @@ impl Demuxer for MatroskaDemuxer {
                 return Ok(None);
             }
         }
-        Ok(self.pending.pop_front())
+        Ok(self.pending.pop_front().map(|sample| sample.packet))
     }
 
     fn scan_packet(&mut self, accepts: &dyn Fn(u32) -> bool) -> Result<PacketStep> {
@@ -639,7 +653,7 @@ impl Demuxer for MatroskaDemuxer {
             return Ok(PacketStep::End);
         }
         Ok(match self.pending.pop_front() {
-            Some(p) if accepts(p.stream) => PacketStep::Packet(p),
+            Some(p) if accepts(p.packet.stream) => PacketStep::Packet(p),
             _ => PacketStep::Skipped,
         })
     }
@@ -868,16 +882,16 @@ mod tests {
         let mut d = open("tests/fixtures/av1_with_audio.webm");
         let audio = d.streams().iter().find(|s| s.kind == StreamKind::Audio).unwrap().id;
         d.seek(Duration::ZERO).unwrap();
-        let key = d.next_packet_for(1).unwrap().unwrap();
+        let key = d.next_packet_for(1).unwrap().unwrap().packet;
         assert!(key.keyframe);
-        let next_audio = d.next_packet_for(audio).unwrap().unwrap();
-        let following = d.next_packet_for(1).unwrap().unwrap();
+        let next_audio = d.next_packet_for(audio).unwrap().unwrap().packet;
+        let following = d.next_packet_for(1).unwrap().unwrap().packet;
         assert!(!following.keyframe);
 
         // Read through the same keyframe while selecting audio, then resume unfiltered.
         d.seek(Duration::ZERO).unwrap();
         loop {
-            let packet = d.next_packet_for(audio).unwrap().unwrap();
+            let packet = d.next_packet_for(audio).unwrap().unwrap().packet;
             if packet.pts == next_audio.pts {
                 assert_eq!(packet.data, next_audio.data);
                 break;

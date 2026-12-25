@@ -138,7 +138,7 @@ mod backend {
             Codec::Eac3 => &["eac3"],
             Codec::Flac => &["flac"],
             Codec::Alac => &["alac"],
-            Codec::Pcm(_) | Codec::SubRip | Codec::WebVtt | Codec::Ass | Codec::Tx3g => &[],
+            Codec::Pcm(_) => &[],
             Codec::Other(id) => match id.as_str() {
                 "V_MPEG1" => &["mpeg1video"],
                 "V_MPEG2" => &["mpeg2video"],

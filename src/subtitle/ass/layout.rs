@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use super::style::{Margins, Style, Styles, alignment, positive};
 use super::{Fields, decode_block, drawing_scale, parse_events, tags};
-use crate::demux::{Codec, Demuxer};
+use crate::demux::{Demuxer, SubtitleCodec, TimedPacket};
 use crate::subtitle::extract::{resolve_durations, subtitle_stream};
 use crate::subtitle::{SubtitleCue, SubtitleError, SubtitleFormat, SubtitleTrack, decode_text};
 use crate::Result;
@@ -71,18 +71,15 @@ impl Track {
     /// Read through EOF on a separate demuxer. Uses CodecPrivate for the
     /// script header. Missing or non-ASS IDs return `None` without reading packets.
     pub fn extract(reader: &mut dyn Demuxer, id: u32) -> Result<Option<Self>> {
-        let Some(stream) = subtitle_stream(reader, id)? else { return Ok(None) };
-        if stream.codec != Codec::Ass {
-            return Ok(None);
-        }
+        let Some(stream) = subtitle_stream(reader, id, SubtitleCodec::Ass)? else { return Ok(None) };
         let styles = Styles::parse(&decode_text(stream.extradata.as_deref().unwrap_or_default()));
         let mut starts = Vec::new();
         let mut events = Vec::new();
-        while let Some(packet) = reader.next_packet_for(id)? {
+        while let Some(TimedPacket { packet, duration }) = reader.next_packet_for(id)? {
             let start = packet.pts;
             starts.push(start);
-            let end = start.saturating_add(packet.duration.unwrap_or_default());
-            if packet.duration.is_some() && end == start {
+            let end = start.saturating_add(duration.unwrap_or_default());
+            if duration.is_some() && end == start {
                 continue;
             }
             if let Some(event) = decode_block(&packet.data, |text, fields, order| {

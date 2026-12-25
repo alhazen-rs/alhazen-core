@@ -3,24 +3,25 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
-use crate::demux::{Codec, Packet};
+use crate::demux::{Packet, SubtitleCodec, TimedPacket};
 
 use super::ass;
 use super::{SubtitleCue, decode_text, normalize_line_endings};
 
-/// Decodes one container subtitle [`Packet`] into zero, one, or more [`SubtitleCue`]s.
+/// Decodes one container subtitle [`TimedPacket`] into zero, one, or more [`SubtitleCue`]s.
 ///
 /// Supported embedded encodings:
-/// - Matroska `S_TEXT/UTF8` / `S_TEXT/ASCII` (`Codec::SubRip`)
-/// - Matroska `S_TEXT/ASS` / `S_TEXT/SSA` (`Codec::Ass`)
-/// - Matroska `S_TEXT/WEBVTT` and ISO-BMFF MP4 `wvtt` (`Codec::WebVtt`)
-/// - MP4 / QuickTime 3GPP Timed Text `tx3g` / `text` (`Codec::Tx3g`)
+/// - Matroska `S_TEXT/UTF8` / `S_TEXT/ASCII` (`SubtitleCodec::SubRip`)
+/// - Matroska `S_TEXT/ASS` / `S_TEXT/SSA` (`SubtitleCodec::Ass`)
+/// - Matroska `S_TEXT/WEBVTT` (`SubtitleCodec::WebVtt`) and MP4 `wvtt` (`SubtitleCodec::Mp4WebVtt`)
+/// - MP4 / QuickTime 3GPP Timed Text `tx3g` / `text` (`SubtitleCodec::Tx3g`)
 ///
 /// Packets without a positive `duration`, empty clearing samples (`tx3g` length 0, MP4 `vtte`),
 /// ASS vector-drawing-only packets, and bitmap codecs return an empty `Vec`.
 /// For Matroska PGS use [`super::pgs::Decoder`].
-pub fn decode_packet(codec: &Codec, packet: &Packet) -> Vec<SubtitleCue> {
-    let Some(duration) = packet.duration.filter(|d| !d.is_zero()) else {
+pub fn decode_packet(codec: &SubtitleCodec, sample: &TimedPacket) -> Vec<SubtitleCue> {
+    let packet = &sample.packet;
+    let Some(duration) = sample.duration.filter(|d| !d.is_zero()) else {
         return Vec::new();
     };
     let start = packet.pts;
@@ -31,31 +32,22 @@ pub fn decode_packet(codec: &Codec, packet: &Packet) -> Vec<SubtitleCue> {
     decode_until(codec, packet, end)
 }
 
-pub(super) fn decode_until(codec: &Codec, packet: &Packet, end: Duration) -> Vec<SubtitleCue> {
+pub(super) fn decode_until(codec: &SubtitleCodec, packet: &Packet, end: Duration) -> Vec<SubtitleCue> {
     let start = packet.pts;
     match codec {
-        Codec::SubRip => decode_plain_text(&packet.data)
+        SubtitleCodec::SubRip | SubtitleCodec::WebVtt => decode_plain_text(&packet.data)
             .map(|text| SubtitleCue { start, end, text })
             .into_iter()
             .collect(),
-        Codec::Ass => ass::decode_block(&packet.data, |text, _, _| text)
+        SubtitleCodec::Ass => ass::decode_block(&packet.data, |text, _, _| text)
             .map(|text| SubtitleCue { start, end, text })
             .into_iter()
             .collect(),
-        Codec::WebVtt => {
-            if is_mp4_wvtt_boxes(&packet.data) {
-                decode_mp4_wvtt(&packet.data)
-                    .into_iter()
-                    .map(|text| SubtitleCue { start, end, text })
-                    .collect()
-            } else {
-                decode_plain_text(&packet.data)
-                    .map(|text| SubtitleCue { start, end, text })
-                    .into_iter()
-                    .collect()
-            }
-        }
-        Codec::Tx3g => decode_tx3g(&packet.data)
+        SubtitleCodec::Mp4WebVtt => decode_mp4_wvtt(&packet.data)
+            .into_iter()
+            .map(|text| SubtitleCue { start, end, text })
+            .collect(),
+        SubtitleCodec::Tx3g => decode_tx3g(&packet.data)
             .map(|text| SubtitleCue { start, end, text })
             .into_iter()
             .collect(),
@@ -97,25 +89,6 @@ fn decode_tx3g(bytes: &[u8]) -> Option<String> {
         return None;
     }
     decode_plain_text(&bytes[2..2 + len])
-}
-
-/// Returns true when `data` is an exact sequence of ISO-BMFF WebVTT sample boxes
-/// (`vttc`, `vtte`, `vtta`) per ISO/IEC 14496-30.
-fn is_mp4_wvtt_boxes(data: &[u8]) -> bool {
-    if data.len() < 8 {
-        return false;
-    }
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let Some((kind, _, end)) = next_iso_box(data, pos) else {
-            return false;
-        };
-        if !matches!(kind, b"vttc" | b"vtte" | b"vtta") {
-            return false;
-        }
-        pos = end;
-    }
-    pos == data.len()
 }
 
 /// Extracts `payl` UTF-8 text from each `vttc` cue box in an ISO-BMFF `wvtt` sample.
@@ -165,14 +138,10 @@ mod tests {
 
     use super::*;
 
-    fn packet(stream: u32, start_ms: u64, dur_ms: Option<u64>, data: Vec<u8>) -> Packet {
-        Packet {
-            stream,
-            pts: Duration::from_millis(start_ms),
+    fn packet(stream: u32, start_ms: u64, dur_ms: Option<u64>, data: Vec<u8>) -> TimedPacket {
+        TimedPacket {
+            packet: Packet { stream, pts: Duration::from_millis(start_ms), keyframe: true, data, generation: 0 },
             duration: dur_ms.map(Duration::from_millis),
-            keyframe: true,
-            data,
-            generation: 0,
         }
     }
 
@@ -193,7 +162,7 @@ mod tests {
         ] {
             let mut sample = (bytes.len() as u16).to_be_bytes().to_vec();
             sample.extend_from_slice(bytes);
-            let cues = decode_packet(&Codec::Tx3g, &packet(3, 0, Some(1000), sample));
+            let cues = decode_packet(&SubtitleCodec::Tx3g, &packet(3, 0, Some(1000), sample));
             assert_eq!(cues[0].text, expected);
         }
     }
@@ -202,7 +171,7 @@ mod tests {
     fn decodes_subrip_ass_tx3g_and_webvtt_packets() {
         // Matroska S_TEXT/UTF8 with trailing NUL and CRLF.
         let srt_pkt = packet(1, 1000, Some(2000), b"Line 1\r\nLine 2\0".to_vec());
-        let cues = decode_packet(&Codec::SubRip, &srt_pkt);
+        let cues = decode_packet(&SubtitleCodec::SubRip, &srt_pkt);
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].start, Duration::from_millis(1000));
         assert_eq!(cues[0].end, Duration::from_millis(3000));
@@ -210,29 +179,29 @@ mod tests {
 
         // Matroska S_TEXT/ASS (ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text).
         let ass_pkt = packet(2, 2000, Some(1500), br"0,0,Default,,0,0,0,,{\an8}Hello, world!\NLine 2".to_vec());
-        let cues = decode_packet(&Codec::Ass, &ass_pkt);
+        let cues = decode_packet(&SubtitleCodec::Ass, &ass_pkt);
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].plain_text(), "Hello, world!\nLine 2");
 
         // Matroska S_TEXT/ASS pure vector drawing packet yields no cue.
         let drawing_pkt = packet(2, 2000, Some(1500), br"1,0,Signs,,0,0,0,,{\p1}m 0 0 l 10 10{\p0}".to_vec());
-        assert!(decode_packet(&Codec::Ass, &drawing_pkt).is_empty());
+        assert!(decode_packet(&SubtitleCodec::Ass, &drawing_pkt).is_empty());
 
         // MP4 tx3g (2-byte BE length + UTF-8 + trailing modifier box).
         let text = "你好世界";
         let mut tx3g = (text.len() as u16).to_be_bytes().to_vec();
         tx3g.extend_from_slice(text.as_bytes());
         tx3g.extend_from_slice(&iso_box(b"styl", &[0, 0]));
-        let cues = decode_packet(&Codec::Tx3g, &packet(3, 500, Some(1000), tx3g));
+        let cues = decode_packet(&SubtitleCodec::Tx3g, &packet(3, 500, Some(1000), tx3g));
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].text, "你好世界");
 
         // Empty tx3g clearing sample yields nothing.
-        assert!(decode_packet(&Codec::Tx3g, &packet(3, 1500, Some(500), vec![0, 0])).is_empty());
+        assert!(decode_packet(&SubtitleCodec::Tx3g, &packet(3, 1500, Some(500), vec![0, 0])).is_empty());
 
         // Matroska raw S_TEXT/WEBVTT packet.
         let mkv_vtt = packet(4, 1000, Some(1000), b"<v Bob>Hi &amp; bye</v>".to_vec());
-        let cues = decode_packet(&Codec::WebVtt, &mkv_vtt);
+        let cues = decode_packet(&SubtitleCodec::WebVtt, &mkv_vtt);
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].plain_text(), "Hi & bye");
 
@@ -240,16 +209,21 @@ mod tests {
         let mut wvtt = Vec::new();
         wvtt.extend_from_slice(&iso_box(b"vttc", &iso_box(b"payl", b"<i>First</i>")));
         wvtt.extend_from_slice(&iso_box(b"vttc", &iso_box(b"payl", b"Second")));
-        let cues = decode_packet(&Codec::WebVtt, &packet(5, 4000, Some(2000), wvtt));
+        let cues = decode_packet(&SubtitleCodec::Mp4WebVtt, &packet(5, 4000, Some(2000), wvtt));
         assert_eq!(cues.len(), 2);
         assert_eq!(cues[0].plain_text(), "First");
         assert_eq!(cues[1].text, "Second");
 
+        // A damaged MP4 sample must never fall back to interpreting box bytes as dialogue.
+        let raw = packet(5, 4000, Some(2000), b"plain text".to_vec());
+        assert!(decode_packet(&SubtitleCodec::Mp4WebVtt, &raw).is_empty());
+        assert_eq!(decode_packet(&SubtitleCodec::WebVtt, &raw)[0].text, "plain text");
+
         let empty_wvtt = iso_box(b"vtte", &[]);
-        assert!(decode_packet(&Codec::WebVtt, &packet(5, 6000, Some(1000), empty_wvtt)).is_empty());
+        assert!(decode_packet(&SubtitleCodec::Mp4WebVtt, &packet(5, 6000, Some(1000), empty_wvtt)).is_empty());
 
         // Bitmap subtitle codec and missing duration yield empty.
-        assert!(decode_packet(&Codec::Other("S_HDMV/PGS".into()), &srt_pkt).is_empty());
-        assert!(decode_packet(&Codec::SubRip, &packet(1, 0, None, b"hi".to_vec())).is_empty());
+        assert!(decode_packet(&SubtitleCodec::Pgs, &srt_pkt).is_empty());
+        assert!(decode_packet(&SubtitleCodec::SubRip, &packet(1, 0, None, b"hi".to_vec())).is_empty());
     }
 }

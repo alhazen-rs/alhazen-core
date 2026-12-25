@@ -473,6 +473,8 @@ fn subtitle_renditions_are_listed_and_fetched_on_demand() {
     server.set_body(
         "master_subs.m3u8",
         "#EXTM3U\n\
+         #EXT-X-MEDIA:TYPE=SUBTITLES,NAME=\"Missing group\",URI=\"bad.m3u8\"\n\
+         #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Bad URI\",URI=\"https://[\"\n\
          #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"subs/en.m3u8\"\n\
          #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Chinese\",LANGUAGE=\"zh\",FORCED=YES,URI=\"subs/zh.m3u8\"\n\
          #EXT-X-STREAM-INF:BANDWIDTH=300000,SUBTITLES=\"subs\"\n\

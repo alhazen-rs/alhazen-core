@@ -24,7 +24,7 @@ mod track;
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::demux::Packet;
+use crate::demux::TimedPacket;
 use crate::{Error, Result};
 use object::Objects;
 pub use sup::SupReader;
@@ -104,13 +104,14 @@ impl Decoder {
     /// Consume a Matroska block containing one or more complete segments of
     /// one display set. Only the PCS supplies presentation time and duration.
     /// A stream or generation change, or a decode error, drops all cached data.
-    pub fn push(&mut self, packet: &Packet) -> Result<Option<Display>> {
+    pub fn push(&mut self, sample: &TimedPacket) -> Result<Option<Display>> {
+        let packet = &sample.packet;
         let source = (packet.stream, packet.generation);
         if self.source != Some(source) {
             self.reset();
             self.source = Some(source);
         }
-        let result = self.decode(&packet.data, packet.pts, packet.duration);
+        let result = self.decode(&packet.data, packet.pts, sample.duration);
         if result.is_err() {
             self.reset();
         }

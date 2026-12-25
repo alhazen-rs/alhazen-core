@@ -164,7 +164,7 @@ mod tests {
     #[test]
     fn garbage_packet_is_an_error_not_a_crash() {
         let mut dec = Vp9Decoder::new(2, false);
-        let p = Packet { stream: 1, pts: Duration::ZERO, duration: None, keyframe: true, data: vec![0xFF; 64], generation: 0 };
+        let p = Packet { stream: 1, pts: Duration::ZERO, keyframe: true, data: vec![0xFF; 64], generation: 0 };
         let sent = dec.send_packet(&p);
         let received = dec.receive_frame();
         assert!(sent.is_err() || received.is_err() || matches!(received, Ok(None)));

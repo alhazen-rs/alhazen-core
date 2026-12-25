@@ -27,8 +27,8 @@ pub fn matroska_codec_id(stream: &StreamInfo) -> Option<String> {
             Codec::Alac => "A_ALAC",
             // Matroska sources keep the original CodecID for codecs we don't model.
             Codec::Other(id) if id.starts_with("V_") || id.starts_with("A_") => id,
-            // Native PCM always decodes it; subtitles and unknown codecs are not fed to ffmpeg.
-            Codec::Pcm(_) | Codec::SubRip | Codec::WebVtt | Codec::Ass | Codec::Tx3g | Codec::Other(_) => return None,
+            // Native PCM always decodes it; the header writer has no BitDepth element.
+            Codec::Pcm(_) | Codec::Other(_) => return None,
         }
         .to_owned(),
     )

@@ -299,7 +299,7 @@ impl Demuxer for FlacDemuxer {
                 Some((frame, len)) if len > 0 => {
                     let data = self.w.at(self.pos, len)?.to_vec();
                     self.pos += len as u64;
-                    return Ok(Some(Packet { stream: 0, pts: self.time(frame.sample), duration: None, keyframe: true, data, generation: 0 }));
+                    return Ok(Some(Packet { stream: 0, pts: self.time(frame.sample), keyframe: true, data, generation: 0 }));
                 }
                 Some(_) => return Ok(None),
                 None => match self.resync(self.pos + 1)? {

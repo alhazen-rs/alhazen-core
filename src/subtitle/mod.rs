@@ -20,8 +20,9 @@ pub mod pgs;
 mod srt;
 mod vtt;
 
+pub use crate::demux::{SubtitleCodec, SubtitleTrackInfo};
 pub use extract::{
-    EmbeddedSubtitleTrack, SubtitleScan, SubtitleTrackInfo, extract_track, extract_tracks, extract_tracks_matching,
+    EmbeddedSubtitleTrack, SubtitleScan, extract_track, extract_tracks, extract_tracks_matching,
 };
 pub use packet::decode_packet;
 pub use vtt::{HlsVttAssembler, VttSegment, VttTimestampMap};

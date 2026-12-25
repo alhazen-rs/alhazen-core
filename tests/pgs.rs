@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use alhazen_core::demux::Packet;
+use alhazen_core::demux::{Packet, TimedPacket};
 use alhazen_core::subtitle::pgs::{Decoder, SupReader, Track};
 
 fn segment(kind: u8, data: &[u8]) -> Vec<u8> {
@@ -12,8 +12,9 @@ fn segment(kind: u8, data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn packet(data: Vec<u8>) -> Packet {
-    Packet { stream: 3, generation: 0, pts: Duration::from_secs(2), duration: None, keyframe: false, data }
+fn packet(data: Vec<u8>) -> TimedPacket {
+    let packet = Packet { stream: 3, generation: 0, pts: Duration::from_secs(2), keyframe: false, data };
+    TimedPacket { packet, duration: None }
 }
 
 const PLACE: &[u8] = &[0, 7, 0, 0, 0, 20, 0, 15];
@@ -41,7 +42,7 @@ fn object(width: u16, height: u16, pixels: &[u8]) -> Vec<u8> {
     segment(0x15, &data)
 }
 
-fn display(image: Vec<u8>) -> Packet {
+fn display(image: Vec<u8>) -> TimedPacket {
     packet([pcs(0x80, false, &[PLACE]), colors(), image, END.to_vec()].concat())
 }
 
@@ -77,10 +78,10 @@ fn sparse_palette_update_reuses_objects_then_empty_composition_clears() {
     let original = decoder.push(&display(object(2, 1, &[1, 2, 0, 0]))).unwrap().unwrap();
     let update = segment(0x14, &[2, 1, 1, 16, 128, 128, 64]);
     let mut change = packet([pcs(0, true, &[]), update, END.to_vec()].concat());
-    change.pts = Duration::from_secs(3);
+    change.packet.pts = Duration::from_secs(3);
     let updated = decoder.push(&change).unwrap().unwrap();
     assert_eq!(original.regions[0].bgra, [WHITE, RED].concat());
-    assert_eq!(updated.start, change.pts);
+    assert_eq!(updated.start, change.packet.pts);
     assert_eq!(updated.regions[0].bgra, [[0, 0, 0, 64], RED].concat());
     let clear = packet([pcs(0, false, &[]), END.to_vec()].concat());
     assert!(decoder.push(&clear).unwrap().unwrap().regions.is_empty());
@@ -114,8 +115,8 @@ fn stream_generation_and_epoch_boundaries_discard_old_images() {
         let state = match case { 0 => 0x80, 1 => 0x40, _ => 0 };
         let mut reuse = packet([pcs(state, false, &[PLACE]), colors(), END.to_vec()].concat());
         match case {
-            2 => reuse.generation += 1,
-            3 => reuse.stream += 1,
+            2 => reuse.packet.generation += 1,
+            3 => reuse.packet.stream += 1,
             4 => decoder.reset(),
             _ => {}
         }
@@ -144,9 +145,9 @@ fn corrupt_input_fails_without_publishing_or_leaking_state() {
         let reuse = packet([pcs(0, false, &[PLACE]), END.to_vec()].concat());
         assert!(decoder.push(&reuse).is_err());
     }
-    for len in 0..initial.data.len() {
+    for len in 0..initial.packet.data.len() {
         let mut decoder = Decoder::default();
-        if let Ok(result) = decoder.push(&packet(initial.data[..len].to_vec())) {
+        if let Ok(result) = decoder.push(&packet(initial.packet.data[..len].to_vec())) {
             assert!(result.is_none());
             assert!(decoder.finish().is_err());
         }

@@ -458,7 +458,7 @@ fn ffmpeg_that_stops_reading_is_an_error_not_a_hang() {
     let start = Instant::now();
     let mut result = Ok(());
     for i in 0..1000u64 {
-        let p = Packet { stream: 1, pts: Duration::from_millis(i * 33), duration: None, keyframe: i == 0, data: vec![0; 100_000], generation: 0 };
+        let p = Packet { stream: 1, pts: Duration::from_millis(i * 33), keyframe: i == 0, data: vec![0; 100_000], generation: 0 };
         result = dec.send_packet(&p);
         if result.is_err() {
             break;

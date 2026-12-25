@@ -14,32 +14,9 @@ use url::Url;
 
 use super::crypto::{decrypt_aes128, sequence_iv};
 use super::http::Fetcher;
-use super::playlist::{InitSection, Key, KeyMethod, Rendition, Segment};
+use super::playlist::{InitSection, Key, KeyMethod, Segment};
 use crate::subtitle::{HlsVttAssembler, SubtitleTrack, VttSegment, parse_vtt_segment_bytes};
 use crate::{Error, Result};
-
-/// A WebVTT subtitle track offered by an HLS master playlist (`EXT-X-MEDIA:TYPE=SUBTITLES`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SubtitleRendition {
-    pub name: String,
-    pub language: Option<String>,
-    pub default: bool,
-    pub forced: bool,
-    /// Media playlist URL for this subtitle rendition.
-    pub uri: Url,
-}
-
-impl SubtitleRendition {
-    pub(crate) fn from_rendition(r: &Rendition) -> Option<Self> {
-        Some(Self {
-            name: r.name.clone(),
-            language: r.language.clone(),
-            default: r.default,
-            forced: r.forced,
-            uri: r.uri.clone()?,
-        })
-    }
-}
 
 /// Downloads one playlist snapshot without a player. The first timestamp map in each
 /// discontinuity is anchored to playlist time. Prefer [`crate::Player::fetch_subtitle_track`]
