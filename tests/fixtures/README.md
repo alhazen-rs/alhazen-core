@@ -228,7 +228,8 @@ packed audio is assembled by the script itself, as ffmpeg's HLS muxer writes TS 
 - `hls/aes/`: AES-128 (`aes/key.bin`, fixed IV), 3 s.
 - `hls/disc/`: three segments of `ts/`, `#EXT-X-DISCONTINUITY`, then a 160×90 encode whose clock
   starts over.
-- `hls/wrap/`: TS VOD whose 33-bit clock starts at 95441 s and wraps 2.7 s in.
+- `hls/wrap/`: TS VOD whose first video PTS is 8589816000 ticks (95442.4 s). The
+  33-bit clock wraps about 1.32 s later. The first video PTS in `seg4.ts` is 241408.
 - `long_gop.ts`: 160×90 H.264 with 10 s GOPs, 12 s (seeking must not scan the whole file).
 
 ## Apple decoders (5.1 Dolby)

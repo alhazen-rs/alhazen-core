@@ -437,7 +437,7 @@ fn a_ts_clock_that_wraps_plays_and_seeks() {
     let (v0, v1, vn) = span(&streams, &all(&mut d), StreamKind::Video);
     assert!(v0 < Duration::from_millis(100) && v1 > Duration::from_millis(5800), "{v0:?}..{v1:?}");
     assert_eq!(vn, 150);
-    // Seek past the wrap (at 2.7 s) from the start: the TS demuxer starts over without the
+    // Seek past the wrap from the start: the TS demuxer starts over without the
     // previous segment's clock.
     let mut d = demux(&server.url("wrap/index.m3u8"));
     let at = d.seek(Duration::from_millis(4500)).unwrap();
@@ -570,6 +570,29 @@ fn subtitle_fetch_uses_the_main_raw_clock_even_with_nonzero_discontinuity_sequen
     let mut live = control.subtitle_playlist(rendition);
     assert_eq!(live.refresh().unwrap(), None);
     assert_eq!(live.track().cues(), track.cues());
+}
+
+#[test]
+fn subtitle_follows_the_ts_clock_after_seeking_past_a_wrap() {
+    let server = Server::dir(root());
+    server.set_body(
+        "clock.m3u8",
+        "#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"English\",URI=\"captions.m3u8\"\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=300000,SUBTITLES=\"s\"\nwrap/index.m3u8\n",
+    );
+    server.set_body("captions.m3u8", "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nbody.vtt\n#EXT-X-ENDLIST\n");
+    // The first video PTS in wrap/seg4.ts is 241408 ticks, four seconds
+    // after seg0.ts's 8589816000 ticks modulo 2^33. Map LOCAL zero to it.
+    server.set_body("body.vtt", "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00.000,MPEGTS:241408\n\n00:00.000 --> 00:01.000\nAfter wrap\n");
+    let mut d = demux(&server.url("clock.m3u8"));
+    let at = d.seek(Duration::from_millis(4500)).unwrap();
+    let control = d.control();
+    let track = control.fetch_subtitle_track(&control.subtitle_renditions()[0]).unwrap();
+    assert_eq!(track.cues().len(), 1);
+    // Converting the wrapped timestamp and its epoch separately can lose a nanosecond.
+    assert!(track.cues()[0].start.abs_diff(at) <= Duration::from_nanos(1), "{:?} vs {at:?}", track.cues()[0]);
+    assert!(track.active_at(Duration::from_millis(500)).next().is_none());
+    assert_eq!(track.active_at(Duration::from_millis(4500)).next().unwrap().text, "After wrap");
 }
 
 #[test]
