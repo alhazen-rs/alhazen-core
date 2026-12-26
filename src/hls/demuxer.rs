@@ -514,7 +514,7 @@ impl HlsDemuxer {
         let reference = lane.ts_ref.filter(|&(_, disc)| disc == s.discontinuity_seq).map(|(r, _)| r).or_else(|| {
             let offset = timeline.offset(lane.role, s.discontinuity_seq)?;
             let raw = s.start.as_nanos() as i128 - offset;
-            (raw >= 0).then(|| (raw * 90_000 / 1_000_000_000) as u64)
+            (raw >= 0).then_some((raw * 90_000 / 1_000_000_000) as u64)
         });
         let params = lane.ts_params.clone().filter(|(_, disc)| *disc == s.discontinuity_seq).map(|(p, _)| p);
         let mut demux = match SegmentDemuxer::open_with(s.data, s.init.as_deref().map(Vec::as_slice), reference, params) {
