@@ -12,8 +12,9 @@ use url::Url;
 
 use super::abr::Abr;
 use super::http::Fetcher;
-use super::playlist::{self, Playlist, Rendition, VariantStream};
+use super::playlist::{self, Playlist, Rendition, SubtitleGroups, SubtitleRendition, VariantStream};
 use super::segment::SegmentDemuxer;
+use super::subtitles::SubtitlePlaylist;
 use super::timeline::{Role, Timeline};
 use super::track::{SegmentData, Start, Track, TrackConfig, TrackEvent};
 use crate::backend::Registry;
@@ -55,6 +56,9 @@ pub struct AudioRendition {
 pub struct HlsControl {
     variants: Vec<VariantInfo>,
     renditions: Vec<AudioRendition>,
+    subtitles: SubtitleGroups,
+    /// Main playlist offsets already observed, keyed by discontinuity sequence.
+    subtitle_offsets: Mutex<HashMap<u64, i128>>,
     current: AtomicUsize,
     requested: Mutex<Option<Variant>>,
     requested_audio: Mutex<Option<usize>>,
@@ -81,6 +85,26 @@ impl HlsControl {
     /// The audio renditions of the variant being played (empty when its audio is muxed in).
     pub fn audio_renditions(&self) -> Vec<AudioRendition> {
         self.renditions.clone()
+    }
+
+    /// The WebVTT subtitle renditions offered by the variant being played.
+    pub fn subtitle_renditions(&self) -> Vec<SubtitleRendition> {
+        self.subtitles.for_variant(self.current_variant()).to_vec()
+    }
+
+    /// Blocking, one-shot download using the main timeline known at the time of the call.
+    /// No network I/O is performed under the timeline lock.
+    pub fn fetch_subtitle_track(&self, rendition: &SubtitleRendition) -> Result<crate::subtitle::SubtitleTrack> {
+        super::subtitles::fetch_with_offsets(&rendition.uri, self.subtitle_clock())
+    }
+
+    /// Follow a subtitle rendition on the main clock. No I/O until the first refresh.
+    pub fn subtitle_playlist(self: &Arc<Self>, rendition: &SubtitleRendition) -> SubtitlePlaylist {
+        SubtitlePlaylist::with_clock(rendition.uri.clone(), Arc::downgrade(self))
+    }
+
+    pub(super) fn subtitle_clock(&self) -> HashMap<u64, i128> {
+        self.subtitle_offsets.lock().unwrap().clone()
     }
 
     /// Switches to another of `audio_renditions()`.
@@ -224,7 +248,8 @@ impl HlsDemuxer {
         let fetch = Fetcher::new(Arc::new(AtomicBool::new(false)));
         let first = fetch.get(url, None)?;
         let text = String::from_utf8_lossy(&first.data);
-        let (variants, renditions) = match playlist::parse(&text, &first.url)? {
+        let (playlist, subtitles) = playlist::parse_with_subtitles(&text, &first.url)?;
+        let (variants, renditions) = match playlist {
             Playlist::Media(_) => {
                 let only = VariantStream {
                     uri: first.url.clone(),
@@ -288,6 +313,8 @@ impl HlsDemuxer {
                 .map(|v| VariantInfo { bandwidth: v.bandwidth, resolution: v.resolution, codecs: v.codecs.clone(), frame_rate: v.frame_rate })
                 .collect(),
             renditions: group.iter().map(|r| AudioRendition { name: r.name.clone(), language: r.language.clone() }).collect(),
+            subtitles,
+            subtitle_offsets: Mutex::new(HashMap::new()),
             current: AtomicUsize::new(chosen),
             requested: Mutex::new(None),
             requested_audio: Mutex::new(None),
@@ -458,7 +485,16 @@ impl HlsDemuxer {
                     {
                         lane.track.switch(v);
                     }
-                    Self::open_segment(lane, timeline, s)?
+                    Self::open_segment(lane, timeline, s)?;
+                    if lane.role == Role::Main && !control.subtitles.is_empty()
+                        && let Some(open) = &lane.seg
+                    {
+                        let mut offsets = control.subtitle_offsets.lock().unwrap();
+                        if lane.jumped {
+                            offsets.clear();
+                        }
+                        offsets.insert(open.disc, open.offset);
+                    }
                 }
                 Some(TrackEvent::End(epoch)) if epoch < lane.epoch => {}
                 Some(TrackEvent::End(_)) => lane.ended = true,
@@ -478,7 +514,7 @@ impl HlsDemuxer {
         let reference = lane.ts_ref.filter(|&(_, disc)| disc == s.discontinuity_seq).map(|(r, _)| r).or_else(|| {
             let offset = timeline.offset(lane.role, s.discontinuity_seq)?;
             let raw = s.start.as_nanos() as i128 - offset;
-            (raw >= 0).then(|| (raw * 90_000 / 1_000_000_000) as u64)
+            (raw >= 0).then_some((raw * 90_000 / 1_000_000_000) as u64)
         });
         let params = lane.ts_params.clone().filter(|(_, disc)| *disc == s.discontinuity_seq).map(|(p, _)| p);
         let mut demux = match SegmentDemuxer::open_with(s.data, s.init.as_deref().map(Vec::as_slice), reference, params) {
@@ -639,12 +675,49 @@ mod tests {
         HlsControl {
             variants: Vec::new(),
             renditions: Vec::new(),
+            subtitles: SubtitleGroups::default(),
+            subtitle_offsets: Mutex::new(HashMap::new()),
             current: AtomicUsize::new(current),
             requested: Mutex::new(None),
             requested_audio: Mutex::new(None),
             events: Mutex::new(None),
             shutdown: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn subtitle_clock_can_arrive_after_the_final_playlist() {
+        let server = crate::hls::test_server::Server::dir("tests/fixtures/hls");
+        server.set_body("subs.m3u8", "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nbody.vtt\n#EXT-X-ENDLIST\n");
+        server.set_body("body.vtt", "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00.000,MPEGTS:1080000\n\n00:01.000 --> 00:02.000\nHi\n");
+        let c = Arc::new(control(0));
+        let url = Url::parse(&server.url("subs.m3u8")).unwrap();
+        let mut live = SubtitlePlaylist::with_clock(url, Arc::downgrade(&c));
+        assert_eq!(live.refresh().unwrap(), None);
+        assert_eq!(live.track().cues()[0].start, Duration::from_secs(1));
+        c.subtitle_offsets.lock().unwrap().insert(0, -10_000_000_000);
+        assert_eq!(live.refresh().unwrap(), None);
+        assert_eq!(live.track().cues()[0].start, Duration::from_secs(3));
+        assert_eq!(server.hits("subs.m3u8"), 1);
+        assert_eq!(server.hits("body.vtt"), 1);
+    }
+
+    #[test]
+    fn subtitle_groups_follow_the_active_variant() {
+        let mut c = control(0);
+        let text = "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"a\",NAME=\"One\",URI=\"one.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"b\",NAME=\"Two\",URI=\"two.m3u8\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=100,SUBTITLES=\"a\"\nmain.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=200,SUBTITLES=\"b\"\nother.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=300\nlast.m3u8\n";
+        let base = Url::parse("https://example.invalid/master.m3u8").unwrap();
+        c.subtitles = playlist::parse_with_subtitles(text, &base).unwrap().1;
+        assert_eq!(c.subtitle_renditions()[0].name, "One");
+        c.variant_changed(1);
+        assert_eq!(c.subtitle_renditions()[0].name, "Two");
+        c.variant_changed(2);
+        assert!(c.subtitle_renditions().is_empty());
     }
 
     fn segment(seq: u64, variant: usize) -> SegmentData {

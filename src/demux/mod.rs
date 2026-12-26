@@ -14,6 +14,7 @@ mod mp4;
 pub(crate) mod mpeg_audio;
 #[cfg(feature = "native")]
 mod ogg;
+mod subtitle;
 #[cfg(feature = "native")]
 mod ts;
 pub(crate) mod tags;
@@ -41,6 +42,7 @@ pub use mp4::Mp4Demuxer;
 pub(crate) use mp4::parse_esds as mp4_parse_esds;
 #[cfg(feature = "native")]
 pub use ogg::OggDemuxer;
+pub use subtitle::{SubtitleCodec, SubtitleTrackInfo};
 #[cfg(feature = "native")]
 pub use ts::{TsDemuxer, VideoParams};
 #[cfg(feature = "hls")]
@@ -236,10 +238,55 @@ pub struct Packet {
     pub generation: u64,
 }
 
+/// A filtered read retains the presentation duration when the container provides one.
+/// Zero denotes an explicitly empty interval. Missing durations can be inferred at EOF.
+#[derive(Clone, Debug)]
+pub struct TimedPacket {
+    pub packet: Packet,
+    pub duration: Option<Duration>,
+}
+
+/// One step of a filtered read. A skipped block is progress, even on a sparse stream.
+pub enum PacketStep {
+    Packet(TimedPacket),
+    Skipped,
+    End,
+}
+
 pub trait Demuxer: Send {
     fn streams(&self) -> &[StreamInfo];
     /// `Ok(None)` at end of stream.
     fn next_packet(&mut self) -> Result<Option<Packet>>;
+    /// Embedded subtitles in container order. IDs refer to entries in [`Self::streams`].
+    /// The corresponding stream kind stays [`StreamKind::Other`]. Each track ID must be unique.
+    /// Reading this list never advances the packet cursor. The default reports no tracks.
+    ///
+    /// For a selection from the full stream list, use [`SubtitleTrackInfo::for_stream_index`].
+    fn subtitle_tracks(&self) -> &[SubtitleTrackInfo] {
+        &[]
+    }
+    /// Consume packets up to and including the next packet with this stream ID.
+    /// Shares a cursor with [`Self::next_packet`]. Use a separate reader for extraction.
+    fn next_packet_for(&mut self, stream: u32) -> Result<Option<TimedPacket>> {
+        loop {
+            match self.scan_packet(&|id| id == stream)? {
+                PacketStep::Packet(sample) => return Ok(Some(sample)),
+                PacketStep::Skipped => continue,
+                PacketStep::End => return Ok(None),
+            }
+        }
+    }
+    /// Advance one unit without searching indefinitely for a match. Keep the predicate
+    /// stable across calls. A container may skip a block before reading its payload.
+    /// Override this to include container durations. The default wraps [`Self::next_packet`]
+    /// with an unknown duration, allowing whole-track extraction to infer end times.
+    fn scan_packet(&mut self, accepts: &dyn Fn(u32) -> bool) -> Result<PacketStep> {
+        Ok(match self.next_packet()? {
+            Some(packet) if accepts(packet.stream) => PacketStep::Packet(TimedPacket { packet, duration: None }),
+            Some(_) => PacketStep::Skipped,
+            None => PacketStep::End,
+        })
+    }
     /// Repositions so the next video packet is a keyframe at or before `target`.
     /// Returns that keyframe's timestamp (or the closest position reached).
     fn seek(&mut self, target: Duration) -> Result<Duration>;

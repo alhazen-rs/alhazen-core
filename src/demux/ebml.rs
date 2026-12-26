@@ -42,7 +42,11 @@ pub mod id {
     pub const BIT_DEPTH: u32 = 0x6264;
     pub const CODEC_DELAY: u32 = 0x56AA;
     pub const SEEK_PRE_ROLL: u32 = 0x56BB;
+    pub const NAME: u32 = 0x536E;
+    pub const LANGUAGE: u32 = 0x22_B59C;
+    pub const LANGUAGE_BCP47: u32 = 0x22_B59D;
     pub const FLAG_DEFAULT: u32 = 0x88;
+    pub const FLAG_FORCED: u32 = 0x55AA;
     pub const DEFAULT_DURATION: u32 = 0x23_E383;
     pub const CUES: u32 = 0x1C53_BB6B;
     pub const CUE_POINT: u32 = 0xBB;
@@ -55,6 +59,7 @@ pub mod id {
     pub const SIMPLE_BLOCK: u32 = 0xA3;
     pub const BLOCK_GROUP: u32 = 0xA0;
     pub const BLOCK: u32 = 0xA1;
+    pub const BLOCK_DURATION: u32 = 0x9B;
     pub const REFERENCE_BLOCK: u32 = 0xFB;
     pub const TITLE: u32 = 0x7BA9;
     pub const TAGS: u32 = 0x1254_C367;
@@ -78,8 +83,33 @@ pub struct Header {
     pub data_start: u64,
 }
 
+const READ_AHEAD: usize = 64 * 1024;
+
+// Limit refills during a local filtered scan without discarding any bytes already buffered.
+// Otherwise a refill at a block header also reads most of the payload we're about to skip.
+struct Input {
+    src: Box<dyn MediaSource>,
+    sparse: bool,
+}
+
+impl Read for Input {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.sparse && buf.len() == READ_AHEAD {
+            self.src.read(&mut buf[..4096])
+        } else {
+            self.src.read(buf)
+        }
+    }
+}
+
+impl Seek for Input {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.src.seek(pos)
+    }
+}
+
 pub struct EbmlReader {
-    inner: BufReader<Box<dyn MediaSource>>,
+    inner: BufReader<Input>,
     seekable: bool,
     pos: u64,
 }
@@ -87,11 +117,15 @@ pub struct EbmlReader {
 impl EbmlReader {
     pub fn new(src: Box<dyn MediaSource>) -> Self {
         let seekable = src.is_seekable();
-        Self { inner: BufReader::with_capacity(64 * 1024, src), seekable, pos: 0 }
+        Self { inner: BufReader::with_capacity(READ_AHEAD, Input { src, sparse: false }), seekable, pos: 0 }
     }
 
     pub fn source(&self) -> &dyn MediaSource {
-        self.inner.get_ref().as_ref()
+        self.inner.get_ref().src.as_ref()
+    }
+
+    pub fn set_sparse(&mut self, enabled: bool) {
+        self.inner.get_mut().sparse = enabled;
     }
 
     pub fn position(&self) -> u64 {
@@ -132,6 +166,12 @@ impl EbmlReader {
         self.inner.read_exact(&mut b)?;
         self.pos += 1;
         Ok(b[0])
+    }
+
+    /// A prefix of the current element without advancing. May be shorter than the header.
+    pub fn peek(&mut self, size: u64) -> io::Result<&[u8]> {
+        let buf = self.inner.fill_buf()?;
+        Ok(&buf[..size.min(buf.len() as u64) as usize])
     }
 
     pub fn read_bytes(&mut self, size: u64) -> io::Result<Vec<u8>> {

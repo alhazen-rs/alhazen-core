@@ -3,7 +3,7 @@
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::time::Duration;
 
-use super::{Codec, Demuxer, Metadata, Packet, PcmFormat, StreamInfo, StreamKind};
+use super::{Codec, Demuxer, Metadata, Packet, PacketStep, PcmFormat, StreamInfo, StreamKind, SubtitleCodec, SubtitleTrackInfo, TimedPacket};
 use crate::source::{CachedSource, MediaSource, cache};
 use crate::{Error, Result};
 
@@ -12,8 +12,10 @@ struct SampleRef {
     offset: u64,
     size: u64,
     pts: Duration,
-    /// Decode time: the order samples must be read in, whatever the file layout.
-    dts: Duration,
+    // Store decode time and duration in the index's native nanoseconds. This keeps
+    // the per-sample footprint unchanged on 64-bit targets when adding durations.
+    dts_ns: u64,
+    duration_ns: u64,
     keyframe: bool,
 }
 
@@ -31,6 +33,7 @@ struct Reader {
 pub struct Mp4Demuxer {
     readers: Vec<Reader>,
     streams: Vec<StreamInfo>,
+    subtitles: Vec<SubtitleTrackInfo>,
     /// All samples of all tracks in decode-time order.
     samples: Vec<SampleRef>,
     cursor: usize,
@@ -73,11 +76,17 @@ impl Mp4Demuxer {
         .map_err(|e| Error::Demux(format!("mp4: {e}")))?;
 
         let mut streams = Vec::new();
+        let mut subtitles = Vec::new();
         let mut samples = Vec::new();
         // The part of a video edit list's skip that re_mp4 doesn't apply (a stream-copy cut): audio
         // skips it too, and only the audio's skip beyond it is encoder priming.
         let mut video_unapplied_skip = Duration::ZERO;
-        for track in mp4.tracks().values() {
+        // Collect subtitle descriptors in the order of the trak boxes.
+        if mp4.moov.traks.len() != mp4.tracks().len() {
+            return Err(Error::Demux("mp4: duplicate track id".into()));
+        }
+        for trak in &mp4.moov.traks {
+            let track = mp4.tracks().get(&trak.tkhd.track_id).ok_or_else(|| Error::Demux("mp4: missing track".into()))?;
             let kind = match track.kind {
                 Some(re_mp4::TrackKind::Video) => StreamKind::Video,
                 Some(re_mp4::TrackKind::Audio) => StreamKind::Audio,
@@ -88,7 +97,6 @@ impl Mp4Demuxer {
                 .map(|s| Codec::from_mp4_codec_string(&s))
                 .unwrap_or_else(|| Codec::Other("unknown".into()));
             let timescale = track.timescale.max(1);
-            let trak = track.trak(&mp4);
             let edit_skip = trak.edts.as_ref().and_then(|e| e.elst.as_ref()).and_then(|elst| {
                 leading_skip(elst.entries.iter().map(|e| e.media_time))
             });
@@ -147,9 +155,10 @@ impl Mp4Demuxer {
             }
             // re_mp4 only knows a few sample entries; QuickTime ProRes tracks come out as
             // "unknown" with no kind, so read the sample entry's FourCC ourselves.
+            let fourcc = sample_entry_fourcc(&moov, track.track_id);
             if matches!(info.codec, Codec::Other(_))
-                && let Some(fourcc) = sample_entry_fourcc(&moov, track.track_id)
-                && let Codec::ProRes = Codec::from_mp4_codec_string(&String::from_utf8_lossy(&fourcc))
+                && let Some(code) = fourcc
+                && let Codec::ProRes = Codec::from_mp4_codec_string(&String::from_utf8_lossy(&code))
             {
                 info.codec = Codec::ProRes;
                 info.kind = StreamKind::Video;
@@ -177,11 +186,26 @@ impl Mp4Demuxer {
             // Tracks re_mp4 has no codec for still have a handler type: an audio track we cannot
             // decode should be reported as such, not silently ignored.
             if info.kind == StreamKind::Other {
-                info.kind = match handler_type(&moov, track.track_id) {
+                let handler = handler_type(&moov, track.track_id);
+                info.kind = match handler {
                     Some(b"soun") => StreamKind::Audio,
                     Some(b"vide") => StreamKind::Video,
                     _ => StreamKind::Other,
                 };
+                if matches!(handler, Some(b"sbtl" | b"text" | b"subt")) {
+                    let codec = match fourcc.as_ref() {
+                        Some(b"tx3g" | b"text") => SubtitleCodec::Tx3g,
+                        Some(b"wvtt") => SubtitleCodec::Mp4WebVtt,
+                        _ => {
+                            let id = fourcc.map(|code| String::from_utf8_lossy(&code).into_owned());
+                            SubtitleCodec::Other(id.unwrap_or_else(|| info.codec.to_string()))
+                        }
+                    };
+                    subtitles.push(SubtitleTrackInfo {
+                        id: info.id, codec, default: info.default, forced: false,
+                        language: track_language(&moov, info.id), name: track_name(&moov, info.id),
+                    });
+                }
             }
             if info.kind == StreamKind::Video
                 && let Some((_, entry)) = sample_entry(&moov, track.track_id)
@@ -189,12 +213,14 @@ impl Mp4Demuxer {
                 // VisualSampleEntry: 78 bytes of fields before its child boxes.
                 visual_colour(entry.get(78..).unwrap_or_default(), &mut info);
             }
+            let delay_ns = start_delay.as_nanos() as u64;
             let track_samples = track.samples.iter().map(|s| SampleRef {
                 stream: track.track_id,
                 offset: s.offset,
                 size: s.size,
                 pts: ticks(s.composition_timestamp - shift, s.timescale.max(1)) + start_delay,
-                dts: ticks(s.decode_timestamp - shift, s.timescale.max(1)) + start_delay,
+                dts_ns: ticks_ns(s.decode_timestamp - shift, s.timescale.max(1)).saturating_add(delay_ns),
+                duration_ns: ticks_ns(s.duration as i64, s.timescale.max(1)),
                 keyframe: s.is_sync,
             });
             match info.codec {
@@ -208,13 +234,16 @@ impl Mp4Demuxer {
             }
             streams.push(info);
         }
+        // Preserve the track-ID order of mp4.tracks().values() for the player's
+        // first video, default audio, and existing consumers of streams().
+        streams.sort_unstable_by_key(|s| s.id);
         for s in streams.iter_mut().filter(|s| s.kind == StreamKind::Audio) {
             s.codec_delay = s.codec_delay.saturating_sub(video_unapplied_skip);
         }
         let samples = interleave_by_time(samples);
         let video_track = streams.iter().find(|s| s.kind == StreamKind::Video).map(|s| s.id);
         let readers = plan_readers(src, &samples, max_shared_window);
-        Ok(Self { readers, streams, samples, cursor: 0, video_track, metadata: (!meta.is_empty()).then_some(meta) })
+        Ok(Self { readers, streams, subtitles, samples, cursor: 0, video_track, metadata: (!meta.is_empty()).then_some(meta) })
     }
 }
 
@@ -223,8 +252,25 @@ impl Demuxer for Mp4Demuxer {
         &self.streams
     }
 
+    fn subtitle_tracks(&self) -> &[SubtitleTrackInfo] {
+        &self.subtitles
+    }
+
     fn metadata(&self) -> Option<&Metadata> {
         self.metadata.as_ref()
+    }
+
+    fn scan_packet(&mut self, accepts: &dyn Fn(u32) -> bool) -> Result<PacketStep> {
+        // The index is in memory. Avoid reading every video frame for a subtitle scan.
+        let Some(sample) = self.samples.get(self.cursor) else { return Ok(PacketStep::End) };
+        if !accepts(sample.stream) {
+            self.cursor += 1;
+            return Ok(PacketStep::Skipped);
+        }
+        let duration = Some(Duration::from_nanos(sample.duration_ns));
+        Ok(self.next_packet()?.map_or(PacketStep::End, |packet| {
+            PacketStep::Packet(TimedPacket { packet, duration })
+        }))
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
@@ -256,7 +302,7 @@ impl Demuxer for Mp4Demuxer {
             .unwrap_or(0);
         // Samples of other tracks with the keyframe's decode time sort before it (by track id).
         let mut index = key;
-        while index > 0 && self.samples[index - 1].dts == self.samples[key].dts {
+        while index > 0 && self.samples[index - 1].dts_ns == self.samples[key].dts_ns {
             index -= 1;
         }
         self.cursor = index;
@@ -276,6 +322,7 @@ fn merge_contiguous(samples: impl Iterator<Item = SampleRef>, max_bytes: u64) ->
             && last.size + s.size <= max_bytes
         {
             last.size += s.size;
+            last.duration_ns = last.duration_ns.saturating_add(s.duration_ns);
             continue;
         }
         out.push(s);
@@ -287,7 +334,7 @@ fn merge_contiguous(samples: impl Iterator<Item = SampleRef>, max_bytes: u64) ->
 /// one that stores all video before all audio would otherwise starve the audio clock while video
 /// back-pressure blocks demuxing.
 fn interleave_by_time(mut samples: Vec<SampleRef>) -> Vec<SampleRef> {
-    samples.sort_by_key(|s| (s.dts, s.stream));
+    samples.sort_by_key(|s| (s.dts_ns, s.stream));
     samples
 }
 
@@ -530,10 +577,48 @@ fn trak(moov: &[u8], track_id: u32) -> Option<&[u8]> {
     })
 }
 
-/// `track_id`'s handler type (`vide`, `soun`, …) from `mdia/hdlr`.
+/// `track_id`'s handler type (`vide`, `soun`, `sbtl`, …) from `mdia/hdlr`.
 fn handler_type(moov: &[u8], track_id: u32) -> Option<&[u8; 4]> {
     let hdlr = child(child(trak(moov, track_id)?, b"mdia")?, b"hdlr")?;
     hdlr.get(8..12)?.try_into().ok()
+}
+
+/// ISO 639-2/T 3-letter language tag from `mdia/mdhd`, if present and not `"und"`.
+fn track_language(moov: &[u8], track_id: u32) -> Option<String> {
+    let mdhd = child(child(trak(moov, track_id)?, b"mdia")?, b"mdhd")?;
+    let at = if mdhd.first() == Some(&1) { 32 } else { 20 };
+    let packed = u16::from_be_bytes(mdhd.get(at..at + 2)?.try_into().ok()?);
+    let chars = [
+        ((packed >> 10) & 0x1F) as u8 + 0x60,
+        ((packed >> 5) & 0x1F) as u8 + 0x60,
+        (packed & 0x1F) as u8 + 0x60,
+    ];
+    if !chars.iter().all(u8::is_ascii_lowercase) {
+        return None;
+    }
+    let lang = std::str::from_utf8(&chars).ok()?;
+    (lang != "und").then(|| lang.to_owned())
+}
+
+/// Human-readable track name from `mdia/hdlr` (ISO-BMFF null-terminated UTF-8 or QuickTime
+/// Pascal-prefixed string).
+fn track_name(moov: &[u8], track_id: u32) -> Option<String> {
+    let hdlr = child(child(trak(moov, track_id)?, b"mdia")?, b"hdlr")?;
+    let raw = hdlr.get(24..)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let slice = if let Some(&len) = raw.first()
+        && len as usize == raw.len() - 1
+        && raw[1..].iter().all(|&b| b != 0)
+    {
+        &raw[1..]
+    } else {
+        let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        &raw[..nul]
+    };
+    let s = std::str::from_utf8(slice).ok()?.trim();
+    (!s.is_empty()).then(|| s.to_owned())
 }
 
 /// `track_id`'s first sample entry as (FourCC, payload).
@@ -753,9 +838,12 @@ fn audio_specific_config(profile: u8, freq_index: u8, chan_conf: u8) -> Vec<u8> 
     v.to_be_bytes().to_vec()
 }
 
+fn ticks_ns(t: i64, timescale: u64) -> u64 {
+    (t.max(0) as u128 * 1_000_000_000 / timescale as u128) as u64
+}
+
 fn ticks(t: i64, timescale: u64) -> Duration {
-    let t = t.max(0) as u128;
-    Duration::from_nanos((t * 1_000_000_000 / timescale as u128) as u64)
+    Duration::from_nanos(ticks_ns(t, timescale))
 }
 
 #[cfg(test)]
@@ -826,7 +914,29 @@ mod tests {
     }
 
     fn sample(stream: u32, offset: u64, size: u64) -> SampleRef {
-        SampleRef { stream, offset, size, pts: Duration::ZERO, dts: Duration::ZERO, keyframe: false }
+        SampleRef { stream, offset, size, pts: Duration::ZERO, dts_ns: 0, duration_ns: 0, keyframe: false }
+    }
+
+    #[test]
+    fn merged_samples_keep_sub_millisecond_durations() {
+        let mut frames = [sample(1, 0, 4), sample(1, 4, 4), sample(1, 8, 4)];
+        for frame in &mut frames {
+            frame.duration_ns = ticks_ns(1, 48000);
+        }
+        let packets = merge_contiguous(frames.into_iter(), 8);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].duration_ns, 41_666);
+        assert_eq!(packets[1].duration_ns, 20_833);
+    }
+
+    #[test]
+    fn zero_length_subtitle_samples_do_not_extend_to_the_next_timestamp() {
+        let source = FileSource::open("tests/fixtures/text_tracks.mp4").unwrap();
+        let mut d = Mp4Demuxer::open(Box::new(source)).unwrap();
+        let first = d.samples.iter_mut().find(|s| s.stream == 42).unwrap();
+        first.duration_ns = 0;
+        let track = crate::subtitle::extract_track(&mut d, 42).unwrap().unwrap();
+        assert!(track.track.cues().is_empty());
     }
 
     #[test]
@@ -1046,11 +1156,12 @@ mod tests {
             offset,
             size: 1,
             pts: Duration::from_millis(ms),
-            dts: Duration::from_millis(ms),
+            dts_ns: ms * 1_000_000,
+            duration_ns: 0,
             keyframe: true,
         };
         let ordered = interleave_by_time(vec![s(1, 0, 0), s(1, 10, 40), s(1, 20, 80), s(2, 100, 0), s(2, 110, 20), s(2, 120, 60)]);
-        let order: Vec<(u32, u128)> = ordered.iter().map(|x| (x.stream, x.dts.as_millis())).collect();
+        let order: Vec<_> = ordered.iter().map(|x| (x.stream, x.dts_ns / 1_000_000)).collect();
         assert_eq!(order, [(1, 0), (2, 0), (2, 20), (1, 40), (2, 60), (1, 80)]);
     }
 

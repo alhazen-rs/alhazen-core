@@ -196,7 +196,7 @@ fn start_time(start: &Start) -> Duration {
 }
 
 /// Fetches and parses a media playlist; returns its final URL too.
-fn load(fetch: &Fetcher, url: &Url) -> Result<(Url, MediaPlaylist)> {
+pub(super) fn load(fetch: &Fetcher, url: &Url) -> Result<(Url, MediaPlaylist)> {
     let f = fetch.get(url, None)?;
     let text = String::from_utf8_lossy(&f.data);
     match playlist::parse(&text, &f.url)? {

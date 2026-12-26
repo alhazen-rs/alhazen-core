@@ -70,7 +70,9 @@ if let Some(frame) = player.current_frame() { /* draw it */ }
 
 - [Getting started](#getting-started)
 - [Integrating with a UI toolkit](#integrating-with-a-ui-toolkit)
-- [External SRT subtitles](#external-srt-subtitles)
+- [Subtitles](#subtitles)
+  - [Text subtitles (SRT, WebVTT, and ASS)](#text-subtitles-srt-webvtt-and-ass)
+  - [Blu-ray bitmap subtitles (PGS)](#blu-ray-bitmap-subtitles-pgs)
 - [Supported formats](#supported-formats)
 - [How decoding is chosen](#how-decoding-is-chosen)
 - [Cargo features](#cargo-features)
@@ -176,31 +178,127 @@ if let Some((VideoFrame::Native(frame), due)) = player.upcoming_frame(Duration::
 [alhazen-gpui](https://github.com/alhazen-rs/alhazen-gpui) is a complete example: about 450
 lines for the player entity and the element.
 
-## External SRT subtitles
+## Subtitles
+
+### Text subtitles (SRT, WebVTT, and ASS)
 
 Parse a sidecar once, then query it at the player's media position on each redraw:
 
 ```rust
 use alhazen_core::subtitle::SubtitleTrack;
 
-// Any encoding: UTF-8, UTF-16, or legacy ones such as Windows-1256 (Arabic), detected.
-let track = SubtitleTrack::from_srt_bytes(&std::fs::read("movie.srt")?);
+// Format (SRT, WebVTT, or ASS/SSA) and encoding (UTF-8, UTF-16, or legacy ones such as
+// Windows-1256 or GBK) are detected from the file's content.
+let track = SubtitleTrack::parse_bytes(&std::fs::read("movie.ass")?);
 // Broken cues are left out; the rest plays. `track.skipped()` lists them (line and reason).
 
 // In the render loop, draw every active cue, including overlapping dialogue.
 for cue in track.active_at(player.position()) {
-    // Draw cue.text as text. It may contain markup from the file.
+    // `cue.text` keeps inline markup as untrusted text; `cue.plain_text()` strips WebVTT/SRT
+    // tags and ASS `{\...}` override blocks, and decodes HTML entities (`&amp;`, `&lt;`, ...).
+    let text = cue.plain_text();
 }
 ```
 
-`from_srt_bytes` reads the file in whatever encoding it was saved in: UTF-8 or UTF-16 (with or
-without a byte order mark), or a legacy encoding such as Windows-1256 (Arabic), Windows-1251
-(Cyrillic) or GBK, guessed the way Firefox guesses unlabeled pages. Text you already have as a
-`&str` goes to `from_srt`.
+`parse_bytes` detects both the character encoding (UTF-8 or UTF-16 with or without a BOM, or a
+legacy encoding such as Windows-1256, Windows-1251 or GBK, guessed the way Firefox guesses
+unlabeled pages) and the subtitle format from content. Explicit entry points (`from_srt`,
+`from_srt_bytes`, `from_vtt`, `from_vtt_bytes`, `from_ass`, `from_ass_bytes`, and `parse` for
+`&str`) are also available.
 
 Replace the displayed subtitles with the query result, clearing them when it is empty.
 Seeking and speed changes need no separate subtitle clock. The application chooses
-the file and renders the text. Embedded tracks and HLS WebVTT are not yet supported.
+the file and renders the text.
+
+For Matroska and MP4, `Demuxer::subtitle_tracks()` lists embedded subtitles in
+container order without advancing the reader. Each `SubtitleTrackInfo` gives the
+subtitle codec, language, name and selection flags. The corresponding entry in
+`streams()` keeps `StreamKind::Other`. Pass the track's `id` to `subtitle::extract_track`.
+IDs can have gaps or appear out of numerical order. For a selection from the full
+stream list, use `SubtitleTrackInfo::for_stream_index(&demuxer, index)?` first.
+MP4 keeps `streams()` in track-ID order for playback, while `subtitle_tracks()`
+follows the file's track order. The two lists can have different indices.
+
+`subtitle::extract_tracks` reads Matroska `S_TEXT/UTF8`, `S_TEXT/WEBVTT`, `S_TEXT/ASS`
+and MP4 `tx3g` and `wvtt` as text. Bitmap tracks return metadata and an empty text
+track. Use `is_text()` or `is_pgs()` to choose a decoder. For single text samples,
+`next_packet_for(id)` returns a `TimedPacket` that `subtitle::decode_packet` takes
+along with the track's `SubtitleCodec`. Extracting a whole text track consumes the
+reader through EOF. Use a separate reader for playback and extract off the UI thread.
+For a bilingual pair, use
+`subtitle::extract_tracks_matching(&mut demuxer, |t| matches!(t.id, 2 | 5))` to read
+both tracks in one pass. MP4 uses its sample index. Local seekable Matroska files
+still require walking block headers, but can skip unrelated payloads.
+
+For long files, create a `subtitle::SubtitleScan` on a separate demuxer. Call
+`advance(256)` on a worker to process up to 256 steps, including skipped blocks.
+After each batch, `new_cues(id)` borrows the newly decoded cues with known durations.
+When `advance` returns true, `finish()` builds the sorted tracks for `active_at`.
+Calling `finish()` earlier reads the remainder. To cancel, drop the scan between
+batches. This leaves the reader at its current position and does not interrupt
+an I/O call in progress.
+
+When a Matroska subtitle lacks both block and default duration, whole-track extraction
+uses the next later timestamp on the same track in display order (RFC 9559 §5.1.3.5.3).
+This includes empty clearing samples. An explicit zero duration stays empty. A final
+cue without a known end is omitted. Single-packet decoding requires a positive duration.
+
+#### Styled ASS and SSA
+
+For positioned text, use `subtitle::ass::Track::parse_bytes(&bytes)` for a sidecar
+or `subtitle::ass::Track::extract(&mut demuxer, id)?` for a Matroska track with
+its script header. `track.text()` provides the ordinary text timeline and diagnostics.
+
+Call `track.active_at(player.position())` to get lines in drawing order. Each
+line borrows styled text runs. Scale its anchor and margins from the script
+resolution (`track.resolution()` when available) to the video rectangle.
+An explicit `\pos` or `\move` sets the position of the alignment point.
+Multiply the straight RGBA alpha values by `line.opacity` for `\fad` and `\fade`.
+The host selects fonts, shapes and wraps text, and handles collisions. Vector
+drawings, karaoke timing and animated style transforms are unsupported.
+
+#### HLS WebVTT
+
+For HLS, refresh `player.subtitle_renditions()` when the variant changes. Call
+`player.fetch_subtitle_track(&rendition)` on a worker thread to download one playlist snapshot.
+This uses the main clock for discontinuities already observed by the player. Later ones fall
+back to playlist timing until reloaded. The standalone `hls::fetch_subtitle_track(&url)`
+has no player clock and assumes the first map is aligned to the playlist.
+
+For live WebVTT, create `let mut subs = player.subtitle_playlist(&rendition)?;`
+and call `subs.refresh()?` on a worker. It returns the suggested delay until the
+next refresh, or `None` at the end of the playlist. Query the last successful
+window with `subs.track().active_at(player.position())`. Overlapping segments
+are reused. A sliding window drops expired segments, and a failed download leaves
+the previous track intact. After the playlist ends, another refresh can realign
+cached cues with a newly observed playback clock without making network requests.
+Create a fresh playlist when switching renditions. The standalone constructor
+`hls::SubtitlePlaylist::new(url)` uses playlist timing alone.
+
+### Blu-ray bitmap subtitles (PGS)
+
+For a `.sup` sidecar, iterate over `subtitle::pgs::SupReader::new(buffered_reader)`.
+For [Matroska PGS](https://www.matroska.org/technical/subtitles.html#hdmv-presentation-graphics-subtitles),
+select a track with `info.is_pgs()` and create one `subtitle::pgs::Decoder::default()`
+for that track. Read packets with `next_packet_for(info.id)` on a separate demuxer.
+Call `decoder.push(&packet)?` for each packet. A return value of `None` means more
+segments are needed. At EOF, call `decoder.finish()` to check for incomplete data.
+
+Both paths yield a `Display`. At `start`, replace the previous overlay with its
+regions in order. An empty display clears the overlay. Clear it also at `end`
+if supplied and no newer display has replaced it. Scale each region's coordinates
+from the display dimensions to the video rectangle. Pixels are BGRA with straight
+alpha. Each region carries its own forced-display flag. After seeking, discard
+queued displays, reset the decoder and feed it from an epoch start or acquisition
+point at or before the target. The decoder keeps only the current graphics state.
+
+For random access to a finite track, use `subtitle::pgs::Track::from_sup(reader)?`
+or `subtitle::pgs::Track::extract(&mut demuxer, info.id)?`. Build the index on a
+worker. It retains the compressed track in memory. Query
+`track.active_at(player.position())?` to borrow the current display, including
+after a backward seek. Clear the overlay on `None`. Repeated queries reuse the
+same bitmap until the display changes. A seek may decode earlier objects and
+palette updates from the nearest independent composition.
 
 ## Supported formats
 
@@ -253,7 +351,13 @@ Containers are recognised by their content, not their extension. Raw video strea
   error naming it and is skipped on live streams; dropping the player never waits on a stalled
   download.
 
-Not yet: subtitles (WebVTT renditions), low-latency HLS, DASH.
+- **Subtitles:** WebVTT renditions (`EXT-X-MEDIA:TYPE=SUBTITLES`, `SUBTITLES="group"`) are listed
+  by `Player::subtitle_renditions()` and loaded on demand via `Player::fetch_subtitle_track`.
+  Supports `X-TIMESTAMP-MAP`, 33-bit timestamp wrap, shared WebVTT headers (`EXT-X-MAP`),
+  byte ranges, AES-128 media segments and cross-segment cue deduplication. For live updates,
+  call `refresh()` on the playlist returned by `Player::subtitle_playlist`.
+
+Not yet: low-latency HLS, DASH.
 
 ### Tags and cover art
 
